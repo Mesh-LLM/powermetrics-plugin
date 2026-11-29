@@ -1,0 +1,73 @@
+---
+title: Install and Enable
+description: Install the plugin from a release, turn on the observation feed, and read the first snapshot.
+---
+
+# Install and enable
+
+The plugin ships as release archives built for macOS on Apple Silicon, Linux
+x86_64 and ARM64, and Windows x86_64. `mesh-llm plugins install` picks the
+archive for the host's target triple from the **latest GitHub release** (not
+`main` — merging does not ship anything, a tag does):
+
+```sh
+mesh-llm plugins install Mesh-LLM/powermetrics-plugin
+```
+
+The plugin needs a host with the `local_inference_observation.v1` and
+`plugin_status.v1` capabilities
+([mesh-llm#2608](https://github.com/Mesh-LLM/mesh-llm/pull/2608) and
+[#2601](https://github.com/Mesh-LLM/mesh-llm/pull/2601)) and refuses to
+initialize on an older one.
+
+## Enable the observation feed
+
+The observation feed is off unless the operator turns it on for this plugin.
+Without it the plugin starts but never has energy to report, so it needs, in
+the node's config:
+
+```toml
+[[plugin]]
+name = "powermetrics-plugin"
+allow_inference_observation = true
+```
+
+## Check it works
+
+Start the node, serve at least one local model, and read `GET /api/status`:
+
+- **No `powermetrics-plugin` entry at all** — the node's GPU has no power
+  sensor the plugin can read (see [Supported
+  hardware](/#supported-hardware)); the plugin publishes nothing until its
+  first reading.
+- **An entry with `state` cycling and `watts` set** — the sensor works; the
+  energy rates appear once requests have run. `idle_watts` appears once 5 s of
+  idle time has been measured, and both rates stay `null` until there is
+  something to divide.
+
+Optionally [price the energy](/getting-started/pricing/) by giving the plugin
+an electricity tariff in its `args`.
+
+## Build from source
+
+```sh
+cargo build --release
+```
+
+```toml
+[[plugin]]
+name = "powermetrics-plugin"
+command = "/absolute/path/to/target/release/powermetrics-plugin"
+allow_inference_observation = true
+```
+
+`just verify` runs the full local check: `cargo fmt --all --check`,
+`cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`,
+and the packaging-script unit tests. The same checks run in CI on Linux
+(x86_64 and ARM64), macOS, and Windows (x86_64 and ARM64); see
+[Releasing](/releasing/) for the workflows.
+
+## Update
+
+Users update with `mesh-llm plugins update powermetrics-plugin`, or by
+re-running the install command.
