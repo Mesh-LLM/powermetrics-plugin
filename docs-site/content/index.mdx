@@ -1,0 +1,137 @@
+---
+title: Mesh powermetrics plugin
+description: The energy a mesh-llm node spends per output token, from its GPU's own power sensor.
+---
+
+# Introducing the powermetrics plugin
+
+The `powermetrics-plugin` is an external [Mesh](https://github.com/Mesh-LLM/mesh-llm)
+plugin that measures how much energy its node spends per output token —
+from the GPU's own power sensor, not an estimate — and shows it in the
+node's `GET /api/status`. It is the meter from
+[mesh-llm#2518](https://github.com/Mesh-LLM/mesh-llm/pull/2518), moved out of
+the host into a plugin as
+[mesh-llm#2581](https://github.com/Mesh-LLM/mesh-llm/issues/2581) asked. The
+host has no energy-specific code.
+
+## Why use it
+
+A seller can only price a GPU against its electricity once the energy per
+token is known — this plugin is the first step of
+[mesh-llm#2320](https://github.com/Mesh-LLM/mesh-llm/issues/2320). It reports:
+
+- the node's **idle draw** — what keeping the GPU on costs whether or not it
+  serves;
+- the **energy per 1,000 output tokens** on top of that idle draw, and
+  including it;
+- optionally, with an electricity price, the **cost per million output
+  tokens** — the price floor beneath which a seller loses money;
+- a console **Energy page** that sets the node's own prices against that cost.
+
+## The shortest useful example
+
+Install it and turn on the observation feed in the node's config:
+
+```sh
+mesh-llm plugins install Mesh-LLM/powermetrics-plugin
+```
+
+```toml
+[[plugin]]
+name = "powermetrics-plugin"
+allow_inference_observation = true
+```
+
+Start the node, serve something, then read
+`GET /api/status`. The plugin's entry under `plugins` looks like this
+(figures are an example; the envelope is the host's, `data` is the plugin's):
+
+```json
+"plugins": {
+  "powermetrics-plugin": {
+    "schema_version": 1,
+    "state": "ready",
+    "received_at_unix_ms": 1793404800000,
+    "fresh_until_unix_ms": 1793404815000,
+    "data": {
+      "source": "nvidia-smi",
+      "idle_watts": 18.4,
+      "wh_per_1k_output_tokens": 0.62,
+      "wh_per_1k_output_tokens_total": 0.71,
+      "output_tokens": 48213,
+      "busy_seconds": 912.0,
+      "idle_seconds": 3120.0,
+      "last_reading_unix_ns": 1793404799512000000,
+      "watts": 212.7,
+      "lost_events": 0
+    }
+  }
+}
+```
+
+The rates stay `null` until there is something to divide: the plugin
+publishes every 5 s, and nothing at all until its first power reading, so a
+node without a supported sensor has no `powermetrics-plugin` entry.
+
+## What the plugin does internally
+
+Three parts cooperate in one Rust binary:
+
+1. A **sampler** (`src/sampler.rs`) reads GPU power once a second —
+   `nvidia-smi` on any OS, IOReport through
+   [macmon](https://github.com/vladkens/macmon) on Apple Silicon, the AMD
+   driver or `amdgpu` hwmon where no NVIDIA GPU is found — and sums each round
+   into one node-wide reading.
+2. The **meter** (`src/meter.rs`) counts each interval between two readings as
+   busy when an execution ran in any part of it, and idle otherwise, from the
+   host's `local_inference_observation` feed. An execution's tokens count only
+   with its share of the busy energy, and only when its whole run was
+   measured.
+3. A **settler** (`src/settle.rs`) applies readings and events in time order,
+   holding an interval open until the feed's watermark has passed it, so a
+   late event still lands in the interval it belongs to.
+
+Every 5 s it publishes the snapshot above. See [How It
+Measures](/architecture/) for the details.
+
+## What commonly goes wrong
+
+- **No entry in `/api/status`** — the node has no supported power sensor, or
+  the sampler found none (a Jetson's integrated GPU reports no board power; a
+  macOS VM's GPU reads 0 W).
+- **The plugin refuses to initialize** — the host predates the
+  `local_inference_observation.v1` and `plugin_status.v1` capabilities
+  ([mesh-llm#2608](https://github.com/Mesh-LLM/mesh-llm/pull/2608),
+  [#2601](https://github.com/Mesh-LLM/mesh-llm/pull/2601)).
+- **It starts but never publishes** — the observation feed is off: the
+  operator must set `allow_inference_observation = true` on the plugin.
+- **The rates stay `null`** — nothing has been served yet, or every execution
+  so far ran through a sampling gap, a loss, or an unmeasured boundary.
+- **The figures look low** — board power covers the GPU only, not the CPU,
+  memory or power supply, so they are a lower bound, labelled with their
+  `source`.
+
+## Supported hardware
+
+| GPU | Source | Notes |
+| --- | --- | --- |
+| NVIDIA, any OS | `nvidia-smi` | One reading per GPU each second, summed for the node. |
+| Apple Silicon | IOReport through [macmon](https://github.com/vladkens/macmon), no sudo | The GPU's share of the SoC. |
+| NVIDIA Jetson | none | The integrated GPU reports no board power, so no readings. |
+| macOS VM | none | The GPU reads 0 W, which is treated as no source. |
+| AMD, Windows | ADLX (`amdadlx64.dll`, installed by the Adrenalin driver), source `adlx` | Read only when `nvidia-smi` finds no GPU. Total board power where the driver reports it, else the GPU's own power. |
+| AMD, Linux | amdgpu hwmon (`power1_average` or `power1_input`), source `amdgpu` | Read only when `nvidia-smi` finds no GPU. |
+| AMD APU | the same, source `adlx-apu` or `amdgpu-apu` | Includes the CPU cores. Read only when no discrete AMD GPU reports power. |
+| Intel | not yet | |
+
+An APU is the exception to the GPU-only rule: its CPU and GPU share one power
+figure, so its `source` says so.
+
+## Learn
+
+- [Install and enable](/getting-started/)
+- [Price the energy](/getting-started/pricing/)
+- [How it measures](/architecture/)
+- [The console Energy page](/console/)
+- [Exact status fields and options](/reference/)
+- [Cut a release](/releasing/)

@@ -1,0 +1,66 @@
+---
+title: Releasing
+description: Tag a version, GitHub Actions builds and publishes the installer archives.
+---
+
+# Releasing
+
+`mesh-llm plugins install Mesh-LLM/powermetrics-plugin` installs from the
+**latest GitHub release** (not `main`). Merging does not ship anything; a tag
+does.
+
+Each release carries, for every target, the versioned name
+`powermetrics-plugin-vX.Y.Z-<target>` and the stable alias
+`powermetrics-plugin-<target>`, each rooted under `powermetrics-plugin/` with
+`plugin.toml` and the executable, as the installer expects:
+
+| Target | Runner | Archive |
+| --- | --- | --- |
+| `aarch64-apple-darwin` | `macos-15` | `.tar.gz` |
+| `x86_64-unknown-linux-gnu` | `ubuntu-22.04` | `.tar.gz` |
+| `aarch64-unknown-linux-gnu` | `ubuntu-22.04-arm` | `.tar.gz` |
+| `x86_64-pc-windows-msvc` | `windows-2022` | `.zip` |
+
+Each archive is published with its `.sha256`.
+
+## The workflows
+
+- [ci.yml](https://github.com/Mesh-LLM/powermetrics-plugin/blob/main/.github/workflows/ci.yml) —
+  formatting, Clippy, tests and builds on five OS runners on every push and
+  PR.
+- [verify.yml](https://github.com/Mesh-LLM/powermetrics-plugin/blob/main/.github/workflows/verify.yml) —
+  the same checks as `just verify` on Linux, macOS and Windows (macOS builds
+  the macmon sampler; the others only `nvidia-smi`).
+- [release.yml](https://github.com/Mesh-LLM/powermetrics-plugin/blob/main/.github/workflows/release.yml) —
+  on a `v*` tag it checks the tag matches the version in `Cargo.toml` and
+  `plugin.toml`, builds and smokes each target on its own runner (unpacks the
+  archive, runs the binary, diffs the declared manifest), and publishes the
+  release with every archive. PRs that touch packaging run the same builds as
+  a dry run, no publish.
+
+## Checklist for a release
+
+1. PR bumping `version` in `Cargo.toml` and `plugin.toml` (and `Cargo.lock`,
+   via `cargo check`). Merge it.
+2. Tag the merge commit and push the tag:
+   ```sh
+   git tag v0.2.1 <merge-sha> && git push origin v0.2.1
+   ```
+3. Check: `mesh-llm plugins install Mesh-LLM/powermetrics-plugin` in a clean
+   `HOME` reports the new version.
+
+Users update with `mesh-llm plugins update powermetrics-plugin`, or by
+re-running the install command.
+
+## Manual fallback
+
+On a machine of the target triple:
+
+```sh
+just package <target>
+gh release create vX.Y.Z --target <sha> dist/*
+```
+
+`just package` runs `cargo build --locked --release` and
+[scripts/package.py](https://github.com/Mesh-LLM/powermetrics-plugin/blob/main/scripts/package.py),
+which lays out `dist/` exactly as the installer expects.

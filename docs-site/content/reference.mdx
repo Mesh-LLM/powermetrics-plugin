@@ -1,0 +1,70 @@
+---
+title: Status and Options
+description: Every snapshot field, config key, plugin argument, and threshold, with defaults.
+---
+
+# Status and options
+
+This page collects the exact fields and values. The repository's README and
+sources stay the source of record.
+
+## Enabling the plugin
+
+| Key | Where | Value |
+| --- | --- | --- |
+| `name` | `[[plugin]]` | `powermetrics-plugin` (installed release) or any label with `command` set when building from source |
+| `command` | `[[plugin]]` | Only when built from source: absolute path to the binary |
+| `allow_inference_observation` | `[[plugin]]` | `true` — required, or the feed stays off and no energy is measured |
+
+The host must offer the `local_inference_observation.v1` and
+`plugin_status.v1` capabilities; the plugin refuses to initialize on an older
+one.
+
+## Plugin arguments
+
+| Argument | Meaning | Validation |
+| --- | --- | --- |
+| `--electricity-price-per-kwh <price>` | What the operator pays per kWh; enables the cost fields | Must parse as a finite number greater than 0 |
+| `--currency <code>` | Currency label for the cost fields, e.g. `EUR` | Must not be empty; needs the electricity price |
+| `--btc-price <price>` | Price of one bitcoin in the tariff's currency; adds the msat cost fields | Finite and greater than 0; needs the electricity price |
+
+Defaults: none. Without arguments there is no tariff and the snapshot carries
+no cost fields. `--flag value` and `--flag=value` both parse; a flag given
+twice, an unknown flag, or a malformed value stops the plugin at startup.
+
+## Snapshot fields (`data`)
+
+| Field | Meaning |
+| --- | --- |
+| `source` | Where readings come from: `nvidia-smi`, `macmon`, `adlx`, `adlx-apu`, `amdgpu`, or `amdgpu-apu` |
+| `watts` | The last reading: board power summed over the GPUs |
+| `last_reading_unix_ns` | When that reading was taken (Unix ns) — a sensor that went quiet shows even while the snapshot is fresh |
+| `idle_watts` | Mean board power while nothing ran; `null` until 5 s of idle time is measured |
+| `wh_per_1k_output_tokens` | Energy per 1,000 output tokens on top of the idle draw; `null` until measured requests have tokens |
+| `wh_per_1k_output_tokens_total` | The same rate including the idle draw during requests |
+| `output_tokens` | Output tokens of the requests whose whole run was measured |
+| `busy_seconds` / `idle_seconds` | What the rates are made of: all measured busy time (including unrated requests) and idle time |
+| `lost_events` | Observation events the host dropped while this plugin read too slowly; work running through a loss is left out of the rates |
+| `electricity_price_per_kwh` / `currency` | Present only with a tariff |
+| `cost_per_1m_output_tokens` / `cost_per_1m_output_tokens_total` | Cost floors; follow the energy rates, so `null` until those are measured |
+| `btc_price` / `cost_msat_per_1m_output_tokens` / `cost_msat_per_1m_output_tokens_total` | Present only with `--btc-price`; same costs in msat |
+
+The envelope around `data` (`schema_version` 1, `state`,
+`received_at_unix_ms`, `fresh_until_unix_ms`) is the host's. The plugin
+publishes every 5 s with a 15 s fresh window, and nothing until its first
+power reading.
+
+## Internal constants
+
+| Constant | Value | Where |
+| --- | --- | --- |
+| Publish interval | 5 s (`PUBLISH_EVERY`) | `src/main.rs` |
+| Freshness window | 15 s (3 × publish interval) | `src/main.rs` |
+| Sampling-gap limit | 10 s (`MAX_SAMPLE_GAP_SECONDS`) — a longer gap leaves an unmeasured hole | `src/meter.rs` |
+| Minimum idle time for `idle_watts` | 5 s (`MIN_IDLE_SECONDS`) | `src/meter.rs` |
+| Status schema | 1 (`plugin_status(1)`) | `src/main.rs` |
+
+## Hosting
+
+Static site, no server-side rendering or runtime database. Worker names and
+commands are listed in the [site README](https://github.com/Mesh-LLM/powermetrics-plugin/blob/main/docs-site/README.md).

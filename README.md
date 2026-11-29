@@ -189,6 +189,11 @@ allow_inference_observation = true
 
 Releasing is described in [RELEASING.md](RELEASING.md).
 
+The same guidance is published as a browsable site in
+[docs-site](docs-site/) (Nextra, the same docs framework Skippy uses):
+`npm run dev` from that directory serves it locally and `npm run build`
+produces the static output.
+
 ## License
 
 Apache-2.0
