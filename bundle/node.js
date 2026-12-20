@@ -137,19 +137,30 @@ function significant(value, digits = 3) {
   return Number(value.toPrecision(digits)).toLocaleString(undefined, { maximumFractionDigits: 6 });
 }
 
-export function money(value, currency) {
+// `digits` significant digits: 3 for amounts, more for a price the owner
+// typed, so 0.2016 per kWh does not show as 0.202.
+export function money(value, currency, digits = 3) {
   if (currency && /^[A-Z]{3}$/.test(currency)) {
     try {
       return new Intl.NumberFormat(undefined, {
         style: "currency",
         currency,
-        maximumSignificantDigits: 3,
+        maximumSignificantDigits: digits,
       }).format(value);
     } catch {
       // An ISO-shaped code the browser does not know: plain number below.
     }
   }
-  return `${significant(value)}${currency ? ` ${currency}` : ""}`;
+  return `${significant(value, digits)}${currency ? ` ${currency}` : ""}`;
+}
+
+// When the plugin's last power reading is older than this, the sensor went
+// quiet: the snapshot may still be fresh, but the totals stopped growing.
+export const QUIET_AFTER_MS = 15000;
+
+export function sensorQuiet(data, nowMs) {
+  const last = finite(data?.last_reading_unix_ns);
+  return last !== null && nowMs - last / 1e6 > QUIET_AFTER_MS;
 }
 
 export function energy(wh) {
@@ -440,7 +451,7 @@ function mountNodePage({ element, host }) {
     tween(figure.energy, row.energyWh, energy);
     figure.energy.detail.textContent = row.aboveIdleWh != null ? `${energy(row.aboveIdleWh)} above idle` : "Idle draw still measuring";
     tween(figure.cost, row.cost, (value) => money(value, currency));
-    figure.cost.detail.textContent = row.cost != null ? `At ${money(tariff.pricePerKwh, currency)} per kWh` : "Set a price per kWh below";
+    figure.cost.detail.textContent = row.cost != null ? `At ${money(tariff.pricePerKwh, currency, 6)} per kWh` : "Set a price per kWh below";
 
     const earningsKnown = earnings !== null;
     figure.earned.wrap.style.display = earningsKnown ? "" : "none";
@@ -496,8 +507,11 @@ function mountNodePage({ element, host }) {
     }
     const first = data === null;
     data = entry.data ?? {};
-    status.textContent = entry.state === "ready" ? "Live" : `Plugin ${entry.state}`;
-    status.style.color = entry.state === "ready" ? tokens.foreground : tokens.warn;
+    const quiet = entry.state === "ready" && sensorQuiet(data, Date.now());
+    status.textContent = quiet
+      ? `No power reading since ${new Date(data.last_reading_unix_ns / 1e6).toLocaleTimeString()}: the totals are paused`
+      : entry.state === "ready" ? "Live" : `Plugin ${entry.state}`;
+    status.style.color = entry.state === "ready" && !quiet ? tokens.foreground : tokens.warn;
     if (first) fillInputs();
     paint();
   }

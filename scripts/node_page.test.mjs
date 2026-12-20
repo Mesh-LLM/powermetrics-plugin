@@ -1,7 +1,17 @@
 // The "My node" page's figures, without a browser: `node --test scripts/`.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { easeOutExpo, effectiveTariff, ledger, readEarnings, share, WINDOWS } from "../bundle/node.js";
+import {
+  easeOutExpo,
+  effectiveTariff,
+  ledger,
+  money,
+  QUIET_AFTER_MS,
+  readEarnings,
+  sensorQuiet,
+  share,
+  WINDOWS,
+} from "../bundle/node.js";
 
 const window = (tokens, energyWh, aboveIdleWh = null) => ({
   output_tokens: tokens,
@@ -110,4 +120,17 @@ test("the easing starts at 0, ends at 1 and only rises", () => {
     assert.ok(value >= previous);
     previous = value;
   }
+});
+
+test("a sensor is quiet once its last reading is older than the limit", () => {
+  const now = 1_800_000_000_000;
+  const at = (ms) => ({ last_reading_unix_ns: ms * 1e6 });
+  assert.equal(sensorQuiet(at(now - 1000), now), false);
+  assert.equal(sensorQuiet(at(now - QUIET_AFTER_MS - 1), now), true);
+  assert.equal(sensorQuiet({}, now), false);
+});
+
+test("a typed price keeps its digits, amounts keep three", () => {
+  assert.match(money(0.2016, "", 6), /^0[.,]2016$/);
+  assert.match(money(0.2016, ""), /^0[.,]202$/);
 });
