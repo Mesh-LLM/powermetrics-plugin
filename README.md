@@ -196,6 +196,23 @@ stays small. A file the plugin cannot read is renamed
 `totals.json.unreadable` and new totals start; delete `totals.json` to start
 again on purpose. The Energy page shows them in a Totals table.
 
+## My node page
+
+The plugin also adds a My node page that reads the totals as one view per
+period (24 hours, 7 days, 30 days, all time): tokens served, energy, what that
+electricity cost and, when pay-lightning can report it, what the node earned
+and the net. A bar splits the energy between serving above the idle draw and
+the rest, and a second one sets the earnings against the electricity.
+
+The price per kWh, its currency and the bitcoin price can be set on the page.
+They stay in that browser only and fall back to the plugin's
+`--electricity-price-per-kwh`, `--currency` and `--btc-price` when cleared.
+
+Earnings come from pay-lightning's `earnings` command, proposed in
+Mesh-LLM/ln-payments-plugin#52 and not released yet. The page asks for it every
+30 seconds and leaves the Earned and Net figures out until it answers with
+amounts per period (`{"last_24h": {"msat": n, "requests": n}, ...}`).
+
 ## Build from source
 
 ```sh

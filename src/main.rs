@@ -142,7 +142,7 @@ async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>)
 }
 
 /// What the plugin needs from the host, what it publishes, and the console
-/// page in `bundle/` that shows it.
+/// pages in `bundle/` that show it: Energy, and My node for the totals.
 fn metadata() -> PluginMetadata {
     PluginMetadata::new(
         NAME,
@@ -160,9 +160,12 @@ fn metadata() -> PluginMetadata {
             .item(inference_observation().required(true))
             .item(plugin_status(1).required(true))
             .item(
-                web_ui().bundle(web_ui_bundle("energy", "bundle")).page(
-                    web_ui_page("energy", "Energy", "energy", "energy.js").bundle_id("energy"),
-                ),
+                web_ui()
+                    .bundle(web_ui_bundle("energy", "bundle"))
+                    .page(
+                        web_ui_page("energy", "Energy", "energy", "energy.js").bundle_id("energy"),
+                    )
+                    .page(web_ui_page("node", "My node", "node", "node.js").bundle_id("energy")),
             )
             .build(),
     )
@@ -268,5 +271,6 @@ mod tests {
             "regenerate it: cargo run -- --print-package-manifest > plugin-manifest.json"
         );
         assert!(root.join("bundle/energy.js").is_file());
+        assert!(root.join("bundle/node.js").is_file());
     }
 }
