@@ -7,7 +7,9 @@
 //! every GPU in it reports power: a partial sum would understate the node, so
 //! a round where a GPU misses its reading is skipped. A board that never
 //! reports power (Jetson's integrated GPU answers `[N/A]`) stops the sampler
-//! after its first round, and so does a macOS VM, whose GPU reads 0 W.
+//! after its first round, and so does a macOS VM, whose GPU reads 0 W. An
+//! `nvidia-smi` that stops after it measured (killed, or lost in a driver
+//! reset) is started again, so the readings and the running totals resume.
 
 #[cfg(windows)]
 mod job;
@@ -79,11 +81,12 @@ impl PowerRound {
     }
 }
 
+/// Reads rounds until the output ends; `true` when any round was recorded.
 async fn read_rounds<R: AsyncBufRead + Unpin>(
     lines: &mut Lines<R>,
     gpus: usize,
     mut record: impl FnMut(f64),
-) -> Result<()> {
+) -> Result<bool> {
     let mut round = PowerRound::new(gpus);
     let mut measured = false;
     while let Some(line) = lines.next_line().await? {
@@ -100,12 +103,12 @@ async fn read_rounds<R: AsyncBufRead + Unpin>(
                 eprintln!(
                     "powermetrics-plugin: nvidia-smi does not report power draw for every GPU; no readings"
                 );
-                return Ok(());
+                return Ok(false);
             }
             Pushed::Complete(None) => {}
         }
     }
-    Ok(())
+    Ok(measured)
 }
 
 mod amd;
@@ -118,15 +121,31 @@ pub fn start(readings: mpsc::UnboundedSender<(&'static str, Reading)>) {
     #[cfg(target_os = "macos")]
     apple::start(readings.clone());
     tokio::spawn(async move {
-        match nvidia::sample(readings.clone()).await {
-            Ok(true) => {}
-            Ok(false) => amd::start(readings),
-            // nvidia-smi listed GPUs and then failed: falling back to AMD would
-            // publish an APU's figure as this node's.
-            Err(error) => eprintln!("powermetrics-plugin: nvidia-smi stopped: {error:#}"),
+        let mut first = true;
+        loop {
+            match nvidia::sample(readings.clone()).await {
+                Ok(nvidia::Ended::NoGpu) if first => return amd::start(readings),
+                Ok(nvidia::Ended::NoPower) => return,
+                // Once nvidia-smi has listed GPUs, falling back to AMD would
+                // publish an APU's figure as this node's: try nvidia-smi again.
+                Ok(nvidia::Ended::NoGpu | nvidia::Ended::Stopped) => {
+                    eprintln!("powermetrics-plugin: nvidia-smi stopped; starting it again")
+                }
+                Err(error) => eprintln!(
+                    "powermetrics-plugin: nvidia-smi stopped: {error:#}; starting it again"
+                ),
+            }
+            first = false;
+            tokio::time::sleep(NVIDIA_RESTART_AFTER).await;
+            if readings.is_closed() {
+                return;
+            }
         }
     });
 }
+
+/// How long a stopped `nvidia-smi` waits before it is started again.
+const NVIDIA_RESTART_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 mod nvidia {
     use super::Reading;
@@ -138,10 +157,19 @@ mod nvidia {
 
     const SOURCE: &str = "nvidia-smi";
 
-    /// `Ok(false)` when `nvidia-smi` is missing or lists no GPU.
+    /// Why a sampling run ended.
+    pub(super) enum Ended {
+        /// `nvidia-smi` is missing or lists no GPU.
+        NoGpu,
+        /// A GPU never reported its power draw.
+        NoPower,
+        /// The readings stopped after at least one was recorded.
+        Stopped,
+    }
+
     pub(super) async fn sample(
         readings: mpsc::UnboundedSender<(&'static str, Reading)>,
-    ) -> Result<bool> {
+    ) -> Result<Ended> {
         let Ok(listing) = Command::new("nvidia-smi")
             .args(["--query-gpu=index", "--format=csv,noheader"])
             .stdin(Stdio::null())
@@ -149,14 +177,14 @@ mod nvidia {
             .output()
             .await
         else {
-            return Ok(false);
+            return Ok(Ended::NoGpu);
         };
         let gpus = String::from_utf8_lossy(&listing.stdout)
             .lines()
             .filter(|line| !line.trim().is_empty())
             .count();
         if !listing.status.success() || gpus == 0 {
-            return Ok(false);
+            return Ok(Ended::NoGpu);
         }
         // `kill_on_drop` ends nvidia-smi with the plugin when it returns. On
         // Windows a plugin killed outright would leave it looping, so it also
@@ -200,7 +228,13 @@ mod nvidia {
             let _ = readings.send((SOURCE, (super::unix_now_ns(), total)));
         })
         .await
-        .map(|()| true)
+        .map(|measured| {
+            if measured {
+                Ended::Stopped
+            } else {
+                Ended::NoPower
+            }
+        })
     }
 }
 
@@ -328,9 +362,10 @@ mod tests {
     async fn recorded(output: &str, gpus: usize) -> Vec<f64> {
         let mut lines = output.as_bytes().lines();
         let mut totals = Vec::new();
-        read_rounds(&mut lines, gpus, |total| totals.push(total))
+        let measured = read_rounds(&mut lines, gpus, |total| totals.push(total))
             .await
             .unwrap();
+        assert_eq!(measured, !totals.is_empty());
         totals
     }
 
