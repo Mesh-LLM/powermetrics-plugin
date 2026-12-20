@@ -100,6 +100,11 @@ impl Tariff {
         }
     }
 
+    /// What `wh` watt-hours cost at this tariff, in its currency.
+    pub fn cost_of_wh(&self, wh: f64) -> f64 {
+        wh / 1000.0 * self.price_per_kwh
+    }
+
     /// Wh per 1,000 tokens is numerically kWh per million tokens, so each
     /// cost is that rate times the price per kWh.
     pub fn cost(&self, energy: &EnergyStatusPayload) -> CostPayload {

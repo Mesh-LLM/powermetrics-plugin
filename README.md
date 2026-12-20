@@ -176,6 +176,26 @@ two differ:
 cargo run -- --print-package-manifest > plugin-manifest.json
 ```
 
+## Totals
+
+`data.totals` adds up what the node served, kept across restarts of the node
+or the plugin: `last_24h`, `last_7d`, `last_30d` and `all_time`, each with
+`output_tokens`, `serving_wh` (GPU energy while requests ran, idle draw
+included), `energy_wh` (every measured hour, serving and idle) and
+`serving_above_idle_wh` (what serving added to a machine that runs anyway,
+`null` until the window holds some idle time). With a tariff, `cost` prices
+`energy_wh` and `cost_above_idle` prices `serving_above_idle_wh`.
+`since_unix` is when the totals began. Tokens here count every request that
+ended, including the ones left out of the per-token rates above.
+
+The windows end now and are built from hourly sums, so they need no time zone.
+The totals are written once a minute to `powermetrics/totals.json` under
+`MESH_LLM_HOME`, or under `~/.mesh-llm` (where the payments plugin keeps its
+ledger). Hours older than 30 days are folded into `all_time`, so the file
+stays small. A file the plugin cannot read is renamed
+`totals.json.unreadable` and new totals start; delete `totals.json` to start
+again on purpose. The Energy page shows them in a Totals table.
+
 ## Build from source
 
 ```sh

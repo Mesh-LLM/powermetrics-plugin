@@ -22,6 +22,7 @@ mod meter;
 mod price;
 mod sampler;
 mod settle;
+mod totals;
 
 use anyhow::Context;
 use mesh_llm_plugin::inference_observation::{InferenceObservationItem, inference_observation};
@@ -36,6 +37,8 @@ use tokio::sync::mpsc;
 
 const NAME: &str = "powermetrics-plugin";
 const PUBLISH_EVERY: Duration = Duration::from_secs(5);
+/// The running totals are written once a minute: a crash loses at most that.
+const SAVE_EVERY_PUBLISHES: u32 = 12;
 
 /// Version 1 of this plugin's `/api/status` snapshot.
 #[derive(Serialize)]
@@ -52,6 +55,15 @@ struct Snapshot {
     energy: meter::EnergyStatusPayload,
     #[serde(flatten)]
     cost: Option<price::CostPayload>,
+    /// Tokens, energy and cost over the last day, week and month and since
+    /// the totals began, kept across restarts.
+    totals: totals::TotalsPayload,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>) {
@@ -71,6 +83,8 @@ async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>)
     let mut last_watts = None;
     let mut lost_events = 0;
     let mut publish = tokio::time::interval(PUBLISH_EVERY);
+    let mut totals = totals::Totals::load(totals::default_path(), unix_now());
+    let mut publishes_since_save = 0;
     loop {
         tokio::select! {
             item = feed.next() => match item {
@@ -100,6 +114,15 @@ async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>)
                 settler.reading(at, watts);
             }
             _ = publish.tick() => {
+                let now = unix_now();
+                totals.record(settler.meter.counters(), now);
+                publishes_since_save += 1;
+                if publishes_since_save >= SAVE_EVERY_PUBLISHES {
+                    publishes_since_save = 0;
+                    if !totals.save() {
+                        eprintln!("{NAME}: running totals not saved");
+                    }
+                }
                 let Some(source) = source else { continue };
                 let energy = settler.meter.status(source);
                 let snapshot = Snapshot {
@@ -107,6 +130,7 @@ async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>)
                     watts: last_watts,
                     lost_events,
                     cost: tariff.as_ref().map(|tariff| tariff.cost(&energy)),
+                    totals: totals.payload(now, tariff.as_ref()),
                     energy,
                 };
                 if let Err(error) = context.publish_status(&snapshot, PUBLISH_EVERY * 3).await {
@@ -183,6 +207,7 @@ mod tests {
             watts: None,
             lost_events: 0,
             cost: tariff.as_ref().map(|tariff| tariff.cost(&energy)),
+            totals: totals::Totals::load(None, 0).payload(0, tariff.as_ref()),
             energy,
         })
         .unwrap()
@@ -194,6 +219,8 @@ mod tests {
         assert_eq!(plain["source"], "adlx");
         assert!(plain.get("cost_per_1m_output_tokens").is_none());
         assert!(plain.get("electricity_price_per_kwh").is_none());
+        assert_eq!(plain["totals"]["last_24h"]["output_tokens"], 0);
+        assert!(plain["totals"]["all_time"].get("cost").is_none());
 
         let args = ["--electricity-price-per-kwh", "0.25", "--currency", "EUR"].map(String::from);
         let priced = snapshot(price::Tariff::from_args(args).unwrap());
@@ -202,6 +229,7 @@ mod tests {
         assert!((priced["cost_per_1m_output_tokens"].as_f64().unwrap() - 0.1).abs() < 1e-12);
         assert!((priced["cost_per_1m_output_tokens_total"].as_f64().unwrap() - 0.15).abs() < 1e-12);
         assert!(priced.get("btc_price").is_none());
+        assert_eq!(priced["totals"]["all_time"]["cost"], 0.0);
         assert!(priced.get("cost_msat_per_1m_output_tokens").is_none());
 
         let args = [

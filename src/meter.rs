@@ -49,8 +49,12 @@ pub struct EnergyMeter {
     /// Requests that ran during the interval since the last sample.
     active: HashSet<ExecutionId>,
     busy_seconds: f64,
+    /// All busy energy, rated or not, for the running totals.
+    busy_joules: f64,
     idle_joules: f64,
     idle_seconds: f64,
+    /// Output tokens of every request that ended, rated or not.
+    served_tokens: u64,
     /// Energy, busy time and tokens of the fully measured requests only.
     rated_joules: f64,
     rated_seconds: f64,
@@ -95,6 +99,7 @@ impl EnergyMeter {
                     self.idle_seconds += elapsed;
                 } else {
                     self.busy_seconds += elapsed;
+                    self.busy_joules += joules;
                     let share = 1.0 / self.active.len() as f64;
                     for request in &self.active {
                         if let Some(energy) = self.requests.get_mut(request) {
@@ -182,12 +187,25 @@ impl EnergyMeter {
         let Some(energy) = self.requests.remove(request) else {
             return;
         };
+        self.served_tokens += energy.tokens.unwrap_or(0);
         if let Some(tokens) = energy.tokens
             && !energy.unmeasured
         {
             self.rated_joules += energy.joules;
             self.rated_seconds += energy.seconds;
             self.output_tokens += tokens;
+        }
+    }
+
+    /// Everything measured since the meter started, whether or not it could
+    /// be rated: what the running totals add up.
+    pub fn counters(&self) -> crate::totals::Counters {
+        crate::totals::Counters {
+            output_tokens: self.served_tokens,
+            busy_joules: self.busy_joules,
+            busy_seconds: self.busy_seconds,
+            idle_joules: self.idle_joules,
+            idle_seconds: self.idle_seconds,
         }
     }
 
@@ -289,6 +307,30 @@ mod tests {
         let above_idle = status.wh_per_1k_output_tokens.unwrap();
         assert!((total - 1_050.0 / 3_600.0).abs() < 1e-9, "{total}");
         assert!((above_idle - 950.0 / 3_600.0).abs() < 1e-9, "{above_idle}");
+    }
+
+    #[test]
+    fn totals_count_every_request_and_all_busy_energy() {
+        let mut meter = EnergyMeter::default();
+        samples(&mut meter, 0, 10, 10.0);
+        // Started with no recent sample, so it is never rated.
+        meter.request_started(1, 30.0);
+        samples(&mut meter, 31, 35, 110.0);
+        meter.tokens_completed(1, 500);
+        meter.request_closed(&1, 35.5);
+        meter.record_power(36.0, 110.0);
+
+        let status = meter.status(SOURCE);
+        assert_eq!(status.output_tokens, 0);
+        let counters = meter.counters();
+        assert_eq!(counters.output_tokens, 500);
+        assert_eq!(counters.busy_seconds, 5.0);
+        assert!(
+            (counters.busy_joules - 550.0).abs() < 1e-9,
+            "{}",
+            counters.busy_joules
+        );
+        assert_eq!(counters.idle_seconds, 10.0);
     }
 
     #[test]

@@ -13,6 +13,8 @@ publish = false
 mesh-llm-plugin = { git = "https://github.com/Mesh-LLM/mesh-llm.git", rev = "3c8fb75a45fd7b85cf5d3b867edacc39b96e4b3f" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
+# The running totals are kept in a JSON file; already in the lockfile.
+serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -23,8 +25,5 @@ macmon = { version = "0.10", default-features = false }
 libloading = "0.8"
 # Already in the lockfile through tokio.
 windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_System_Threading"] }
-
-[dev-dependencies]
-serde_json = "1"
 
 [workspace]
