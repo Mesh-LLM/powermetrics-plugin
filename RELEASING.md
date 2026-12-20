@@ -6,7 +6,8 @@ triple: `powermetrics-plugin-<target>.tar.gz`, or `.zip` on Windows, with its
 `.sha256`. Merging does not ship anything; a tag does.
 
 Each release carries, for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`,
-`aarch64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`, the versioned name
+`aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` and
+`aarch64-pc-windows-msvc`, the versioned name
 `powermetrics-plugin-vX.Y.Z-<target>` and the stable alias
 `powermetrics-plugin-<target>`, each rooted under `powermetrics-plugin/` with
 `plugin.toml` and the executable, as the installer expects.

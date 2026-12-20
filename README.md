@@ -91,7 +91,9 @@ mesh-llm plugins install Mesh-LLM/powermetrics-plugin
 ```
 
 Release archives are built for macOS on Apple Silicon, Linux x86_64 and
-ARM64, and Windows x86_64. The plugin needs a host with the
+ARM64, and Windows x86_64 and ARM64. Power readings require a supported sensor
+and driver. On Windows ARM64, the ADLX DLL must also be compatible with a
+native ARM64 process. The plugin needs a host with the
 `local_inference_observation.v1` and `plugin_status.v1` capabilities
 ([mesh-llm#2608](https://github.com/Mesh-LLM/mesh-llm/pull/2608) and
 [#2601](https://github.com/Mesh-LLM/mesh-llm/pull/2601)), and refuses to
