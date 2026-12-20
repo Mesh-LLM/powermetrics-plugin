@@ -1,0 +1,50 @@
+---
+title: Energy Page
+description: The console page that shows the snapshot and sets the node's prices against the measured cost.
+---
+
+# The Energy page
+
+The plugin adds an **Energy** page to the node's console, declared in
+[plugin-manifest.json](https://github.com/Mesh-LLM/powermetrics-plugin/blob/main/plugin-manifest.json)
+and drawn by
+[bundle/energy.js](https://github.com/Mesh-LLM/powermetrics-plugin/blob/main/bundle/energy.js).
+It shows the same snapshot that `GET /api/status` carries, refreshed every
+5 s: the board power now, the idle draw, both energy rates, the costs when a
+price is set, and the board power of the last 10 minutes against the idle
+draw. The page reads `/api/status` like any other client and keeps nothing.
+
+## Setting prices against cost
+
+For each model the node prices, the page also sets its output price against
+its cost. Since mesh-llm 0.79 prices live in the `pay-lightning` plugin, so
+the page reads them every 30 s with its `pricing` command (`POST
+/api/plugins/pay-lightning/tools/control`). pay-lightning answers only once a
+wallet plugin is bound to it; without either, the panel stays hidden and the
+energy figures show as usual. Each priced model is labelled:
+
+- **Above cost** — the price covers the cost with the idle draw included;
+- **Pays only if the machine runs anyway** — above the cost on top of idle,
+  below the cost with idle included;
+- **Below cost** — every token loses money.
+
+The cost is measured across every model the node serves, not per model. The
+comparison needs `--btc-price`; without it the prices show in msat only.
+Other sellers' prices are no longer advertised in the model catalog, so the
+page no longer shows the cheapest one.
+
+## What commonly goes wrong
+
+- **The pricing panel is hidden** — no wallet plugin is bound to
+  pay-lightning, or pay-lightning is absent; the page only reads prices, it
+  never sets them.
+- **No comparison shown** — the plugin was started without `--btc-price`.
+- **The page is missing after install** — the installed release predates the
+  web-UI manifest; update the plugin.
+
+`plugin-manifest.json` is generated from the binary, and a test fails when
+the two differ:
+
+```sh
+cargo run -- --print-package-manifest > plugin-manifest.json
+```

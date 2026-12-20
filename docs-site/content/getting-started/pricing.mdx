@@ -1,0 +1,62 @@
+---
+title: Price the Energy
+description: Give the plugin an electricity tariff and it reports the cost per million output tokens, optionally in msat.
+---
+
+# Price the energy
+
+Without a tariff the plugin reports only energy. Give it what you pay for
+electricity and it also reports what a million output tokens cost — the
+price floor of [mesh-llm#2320](https://github.com/Mesh-LLM/mesh-llm/issues/2320),
+step 2. The tariff comes from the plugin's `args` in the node config:
+
+```toml
+[[plugin]]
+name = "powermetrics-plugin"
+allow_inference_observation = true
+args = ["--electricity-price-per-kwh", "0.25", "--currency", "EUR"]
+```
+
+`data` then carries `electricity_price_per_kwh`, `currency`, and two costs in
+that currency:
+
+- `cost_per_1m_output_tokens` — on top of the idle draw, the floor for a
+  machine that runs anyway;
+- `cost_per_1m_output_tokens_total` — idle draw included, the floor for a
+  machine that runs only to serve.
+
+The costs follow the energy rates, so they stay `null` until those are
+measured. Wh per 1,000 tokens is numerically kWh per million tokens, so each
+cost is simply that rate times the price per kWh.
+
+## Costs in msat
+
+Sellers price in msat per million tokens. Add the price of one bitcoin, in
+the same currency as the electricity, and both costs are also given in msat:
+
+```toml
+args = ["--electricity-price-per-kwh", "0.25", "--currency", "EUR", "--btc-price", "95000"]
+```
+
+`data` then also carries `btc_price`, `cost_msat_per_1m_output_tokens` and
+`cost_msat_per_1m_output_tokens_total`. The plugin asks no outside service
+for the rate — update `--btc-price` yourself when it moves. With a bitcoin
+price set, the [Energy page](/console/) can set the node's own prices against
+the measured cost.
+
+## What commonly goes wrong
+
+- **An unknown or malformed argument stops the plugin at startup** — this is
+  deliberate, so a mistyped flag shows instead of silently pricing nothing.
+  Refused: an unknown flag, a non-number or non-positive price (`0`, `-1`,
+  `NaN`, infinity), a given-twice flag, an empty `--currency`,
+  `--currency` or `--btc-price` without `--electricity-price-per-kwh`.
+- **The costs stay `null`** — the energy rates are not measured yet; the
+  costs follow them.
+- **The figures are a lower bound** — they cover the GPU's own sensor, not
+  the rest of the machine.
+
+Values may also be given inline: `--electricity-price-per-kwh=0.25` and
+`--currency=EUR` parse the same as separate arguments. See [Status and
+Options](/reference/#plugin-arguments) for the exact accepted values and
+defaults.

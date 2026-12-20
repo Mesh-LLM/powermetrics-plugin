@@ -1,0 +1,78 @@
+---
+title: How It Measures
+description: A power sampler, an energy meter, and a settler that applies readings and events in time order.
+---
+
+# How it measures
+
+Three parts cooperate in one Rust binary ([src/](https://github.com/Mesh-LLM/powermetrics-plugin/blob/main/src)):
+`sampler.rs` reads power, `meter.rs` turns readings plus request activity into
+energy, and `settle.rs` feeds both in time order. `main.rs` owns the 5 s
+publish loop; `price.rs` turns measured energy into money.
+
+## The sampler
+
+- **NVIDIA, any OS**: one `nvidia-smi` process streams
+  `--query-gpu=index,power.draw --format=csv,noheader,nounits --loop-ms=1000` —
+  a reading per GPU each second, each round summed into one node-wide
+  reading. A round only counts when every GPU in it reports power: a partial
+  sum would understate the node, so a round where a GPU misses its reading is
+  skipped. On Windows the child runs in a job object so it cannot outlive the
+  plugin.
+- **Apple Silicon**: IOReport through
+  [macmon](https://github.com/vladkens/macmon) on its own thread — the GPU's
+  share of the SoC, no sudo. A first reading of 0 W means no source (a macOS
+  VM); later 0 W readings are skipped.
+- **AMD**: used only when `nvidia-smi` finds no GPU. On Windows, ADLX from
+  the Adrenalin driver's `amdadlx64.dll` (loaded at run time — no driver, no
+  source); on Linux, the amdgpu driver's hwmon file
+  (`power1_average`, or `power1_input` where the kernel exposes that).
+  `adlx`/`amdgpu` are discrete GPUs; `adlx-apu`/`amdgpu-apu` mean the CPU
+  cores share the power figure.
+
+A board that never reports power — a Jetson's integrated GPU answers
+`[N/A]` — stops the sampler after its first round. The source of each
+reading is published as the snapshot's `source`.
+
+## The meter
+
+What runs comes from the host's local inference observation feed:
+executions of this node's own models, including requests from peers — work
+the node only forwards never counts. The meter:
+
+1. Counts each interval between two power readings as **busy** when an
+   execution ran in any part of it, and **idle** otherwise. The interval's
+   energy integrates the two readings as a trapezoid:
+   `(previous_watts + watts) / 2 × seconds`.
+2. Splits a busy interval's energy **equally among the executions that ran in
+   it**, so concurrent requests share.
+3. Rates an execution only when its **whole run was measured**: a sampling
+   gap longer than 10 s, a reading missing at its start or end, or a loss in
+   the feed leaves its tokens out. Tokens and energy therefore always
+   describe the same work.
+
+Readings start counting only once a local model is served (`ModelReady`, or
+ready models in a snapshot), so the idle draw is the node's draw **with a
+model loaded**. `idle_watts` is reported once 5 s of idle time has been
+measured. The two rates divide the fully measured requests' share of busy
+energy by their output tokens — `wh_per_1k_output_tokens` subtracts the idle
+draw those requests absorbed, `wh_per_1k_output_tokens_total` does not.
+
+## The settler and the publish loop
+
+Readings come from the plugin's clock and events from the host's, both Unix
+nanoseconds on the same machine. The settler applies both in time order and
+settles an interval only once the feed's watermark has passed it, so an
+event that arrives late still lands in the interval it belongs to, and
+nothing already counted changes.
+
+Every 5 s the plugin publishes a snapshot with a 15 s fresh window (three
+publish intervals). When the feed overflows — the host dropped batches
+because this plugin read too slowly — the plugin restarts from a snapshot:
+what ran through the loss keeps intervals busy but is never rated, and the
+drop is counted in `lost_events`. A node without a supported sensor
+publishes nothing at all.
+
+The host itself has no energy-specific code; all of this lives in the
+plugin. Exact status fields and thresholds are listed in [Status and
+Options](/reference/).
