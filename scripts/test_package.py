@@ -31,7 +31,9 @@ class PackageTest(unittest.TestCase):
         self.assertTrue(executable.mode & 0o111, 'the executable keeps its execute bit')
         self.assertTrue({'powermetrics-plugin/plugin.toml', 'powermetrics-plugin/README.md',
                          'powermetrics-plugin/LICENSE', 'powermetrics-plugin/plugin-manifest.json',
-                         'powermetrics-plugin/bundle/energy.js'} <= names)
+                         'powermetrics-plugin/bundle/energy.js',
+                         'powermetrics-plugin/bundle/node.js'} <= names)
+        self.assertFalse(any(name.endswith('.test.mjs') for name in names), 'page tests stay out')
 
     def test_a_windows_target_gets_zips_with_an_exe(self):
         paths = package.package(self.binary, 'x86_64-pc-windows-msvc', self.root / 'dist')
@@ -42,6 +44,7 @@ class PackageTest(unittest.TestCase):
         self.assertIn('powermetrics-plugin/plugin.toml', names)
         self.assertIn('powermetrics-plugin/plugin-manifest.json', names)
         self.assertIn('powermetrics-plugin/bundle/energy.js', names)
+        self.assertIn('powermetrics-plugin/bundle/node.js', names)
 
     def test_each_archive_has_a_matching_checksum_file(self):
         for path in package.package(self.binary, 'aarch64-apple-darwin', self.root / 'dist'):

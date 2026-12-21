@@ -91,6 +91,18 @@ function verdict(price, data, tokens) {
   return { text: "Above cost", color: tokens.good };
 }
 
+function energy(wh) {
+  if (wh >= 1000) return `${significant(wh / 1000)} kWh`;
+  return `${significant(wh)} Wh`;
+}
+
+const WINDOWS = [
+  ["last_24h", "Last 24 hours"],
+  ["last_7d", "Last 7 days"],
+  ["last_30d", "Last 30 days"],
+  ["all_time", "Since"],
+];
+
 function duration(seconds) {
   if (seconds < 90) return `${Math.round(seconds)} s`;
   if (seconds < 5400) return `${Math.round(seconds / 60)} min`;
@@ -205,7 +217,30 @@ function mountEnergyPage({ element, host }) {
     priceNote,
   );
 
-  element.append(status, grid, pricePanel, chartPanel);
+  // Kept by the plugin across restarts, so they outlive this page's history.
+  const totalsPanel = el("section", {
+    background: tokens.panelStrong,
+    border: `1px solid ${tokens.border}`,
+    borderRadius: tokens.radiusLarge,
+    display: "none",
+    gap: "8px",
+    padding: "14px 16px",
+  });
+  totalsPanel.setAttribute("aria-label", "Totals");
+  const totalsTable = el("div", {
+    alignItems: "baseline",
+    columnGap: "16px",
+    display: "grid",
+    rowGap: "6px",
+  });
+  const totalsNote = el("p", { color: tokens.foreground, fontSize: "0.75rem", margin: "0", opacity: "0.7" }, "");
+  totalsPanel.append(
+    el("h3", { color: tokens.foreground, fontSize: "0.8125rem", fontWeight: "600", margin: "0" }, "Totals"),
+    totalsTable,
+    totalsNote,
+  );
+
+  element.append(status, grid, totalsPanel, pricePanel, chartPanel);
 
   const history = [];
   let lastReading = null;
@@ -242,6 +277,34 @@ function mountEnergyPage({ element, host }) {
       cost != null
         ? `Prices and costs per million output tokens. Your cost: ${formatMsat(cost)} on top of idle${total != null ? `, ${formatMsat(total)} idle included` : ""}, measured across every model this node serves.`
         : "Prices per million output tokens. Your cost shows here once the plugin has --electricity-price-per-kwh and --btc-price and has measured a request.";
+  }
+
+  function renderTotals(data) {
+    const totals = data?.totals;
+    totalsPanel.style.display = totals ? "grid" : "none";
+    if (!totals) return;
+    const priced = typeof data.electricity_price_per_kwh === "number";
+    totalsTable.style.gridTemplateColumns = `minmax(0, 1.4fr) repeat(${priced ? 4 : 3}, minmax(0, 1fr))`;
+    const cell = (text, style = {}) => el("span", { color: tokens.foreground, fontSize: "0.8125rem", overflowWrap: "anywhere", ...style }, text);
+    const head = (text) => cell(text, { fontSize: "0.75rem", fontWeight: "600", opacity: "0.7" });
+    const cells = [head(""), head("Output tokens"), head("Serving"), head("Above idle")];
+    if (priced) cells.push(head("Electricity"));
+    for (const [key, label] of WINDOWS) {
+      const window = totals[key];
+      if (!window) continue;
+      const since = key === "all_time" ? `${label} ${new Date(totals.since_unix * 1000).toLocaleDateString()}` : label;
+      cells.push(
+        cell(since),
+        cell((window.output_tokens ?? 0).toLocaleString()),
+        cell(energy(window.serving_wh ?? 0)),
+        cell(window.serving_above_idle_wh != null ? energy(window.serving_above_idle_wh) : "–"),
+      );
+      if (priced) cells.push(cell(window.cost != null ? money(window.cost, data.currency) : "–"));
+    }
+    totalsTable.replaceChildren(...cells);
+    totalsNote.textContent = `Serving is the GPU energy while requests ran, idle draw included; above idle is what serving added to a machine that runs anyway.${
+      priced ? " Electricity is every hour the plugin measured, serving and idle." : ""
+    } GPU sensor only, so the whole machine draws more.`;
   }
 
   function show(key, text) {
@@ -292,6 +355,7 @@ function mountEnergyPage({ element, host }) {
     show("tokens", (data.output_tokens ?? 0).toLocaleString());
     show("time", `${duration(data.busy_seconds ?? 0)} / ${duration(data.idle_seconds ?? 0)}`);
     draw(data.idle_watts);
+    renderTotals(data);
     latest = data;
     renderPrices();
   }

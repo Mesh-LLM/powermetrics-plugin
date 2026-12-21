@@ -9,6 +9,7 @@ verify:
     cargo clippy --locked --all-targets -- -D warnings
     cargo test --locked
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
+    node --test scripts/node_page.test.mjs
 
 # Build a release binary and package it for this machine's target triple.
 package target:

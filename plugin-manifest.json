@@ -8,6 +8,14 @@
         "bundle_id": "energy",
         "entry_script": "energy.js",
         "placement": "auxiliary"
+      },
+      {
+        "id": "node",
+        "label": "My node",
+        "route": "node",
+        "bundle_id": "energy",
+        "entry_script": "node.js",
+        "placement": "auxiliary"
       }
     ],
     "bundles": [
