@@ -108,6 +108,20 @@ name = "powermetrics-plugin"
 allow_inference_observation = true
 ```
 
+### Verify a release
+
+Each release carries a `SHA256SUMS` file covering every archive, and build
+provenance attestations for every archive and for `SHA256SUMS`. With the
+archives and `SHA256SUMS` in one directory:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+gh attestation verify powermetrics-plugin-<target>.tar.gz --repo Mesh-LLM/powermetrics-plugin
+```
+
+Use the `.zip` name for a Windows target. On macOS, `shasum -a 256 -c
+SHA256SUMS --ignore-missing` does the same check.
+
 ## Price floor
 
 Give the plugin what you pay for electricity and it also reports what a

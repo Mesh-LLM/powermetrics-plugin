@@ -20,7 +20,11 @@ Each release carries, for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`,
    ```
    `.github/workflows/release.yml` (also run as a no-publish dry run on PRs
    that touch packaging) checks the tag matches the version, builds and smokes
-   each target on its own runner, and publishes the release with every archive.
+   each target on its own runner, writes one `SHA256SUMS` over the 10 archives
+   (it fails on any other count or on a `.sha256` sidecar that disagrees),
+   then, for a tag only, checks the archives against it, attests every archive
+   and `SHA256SUMS`, and publishes the release with all of them. A new build
+   target changes the expected count in the `checksums` job.
 3. Check: `mesh-llm plugins install Mesh-LLM/powermetrics-plugin` in a clean
    `HOME` reports the new version.
 
