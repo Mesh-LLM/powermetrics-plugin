@@ -1,6 +1,7 @@
-// The "My node" page's figures, without a browser: `node --test scripts/`.
+// The pages' figures, without a browser: `node --test scripts/`.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { ownPrices, verdict } from "../bundle/energy.js";
 import {
   easeOutExpo,
   effectiveTariff,
@@ -10,6 +11,7 @@ import {
   readEarnings,
   sensorQuiet,
   share,
+  typed,
   WINDOWS,
 } from "../bundle/node.js";
 
@@ -75,14 +77,60 @@ test("a price set on the page wins over the plugin's and can be reset", () => {
   assert.equal(effectiveTariff(data, { pricePerKwh: 0 }).pricePerKwh, 0);
 });
 
+test("changing one field keeps the others on the plugin's prices", () => {
+  let data = { electricity_price_per_kwh: 0.2, btc_price: 95000, currency: "EUR" };
+  const saved = typed({ window: "last_7d" }, "pricePerKwh", " 0.31 ");
+  assert.deepEqual(saved, { window: "last_7d", pricePerKwh: 0.31 });
+  // The plugin restarts with another bitcoin price.
+  data = { ...data, btc_price: 60000 };
+  assert.deepEqual(effectiveTariff(data, saved), { pricePerKwh: 0.31, btcPrice: 60000, currency: "EUR", local: true });
+  assert.equal(typed(saved, "currency", "usd").currency, "USD");
+  assert.equal(effectiveTariff(data, typed(saved, "pricePerKwh", "")).pricePerKwh, 0.2);
+});
+
+test("no net over a time the totals don't cover", () => {
+  const day = 86_400;
+  const earnings = readEarnings(Object.fromEntries(WINDOWS.map(([key]) => [key, { msat: 50_000_000 }])));
+  const tariff = effectiveTariff({ electricity_price_per_kwh: 0.2, btc_price: 100000 }, {});
+  const shown = (age) =>
+    WINDOWS.map(([key]) => ledger(totals, earnings, tariff, key, (totals.since_unix + age) * 1000))
+      .map((row) => row.net !== null);
+  assert.deepEqual(shown(3600), [false, false, false, false]);
+  assert.deepEqual(shown(5 * day), [true, false, false, false]);
+  // Nothing says when the earnings of all time began.
+  assert.deepEqual(shown(31 * day), [true, true, true, false]);
+  const row = ledger(totals, earnings, tariff, "last_30d", (totals.since_unix + 5 * day) * 1000);
+  assert.equal(row.priced, true);
+  assert.equal(row.earned, 50);
+  assert.equal(row.cost, 3);
+});
+
+test("a price is only called below cost when output is all it sells", () => {
+  const tokens = { bad: "bad", good: "good", warn: "warn", foreground: "plain" };
+  const data = { btc_price: 95000, cost_msat_per_1m_output_tokens: 100, cost_msat_per_1m_output_tokens_total: 200 };
+  const rows = ownPrices({
+    output: { output_msat_per_million: 50, input_msat_per_million: 0 },
+    both: { output_msat_per_million: 50, input_msat_per_million: 40 },
+    between: { output_msat_per_million: 150 },
+    above: { output_msat_per_million: 250, input_msat_per_million: 40 },
+  });
+  assert.deepEqual(rows.map((row) => verdict(row, data, tokens)), [
+    { text: "Below cost", color: "bad" },
+    { text: "Below cost, input sales not counted", color: "warn" },
+    { text: "Pays only if the machine runs anyway", color: "warn" },
+    { text: "Above cost", color: "good" },
+  ]);
+});
+
 test("earnings and the net need a bitcoin price", () => {
   const earnings = readEarnings({ last_24h: { msat: 50_000_000, requests: 12 } });
-  const withBtc = ledger(totals, earnings, effectiveTariff({ electricity_price_per_kwh: 0.2, btc_price: 100000 }, {}), "last_24h");
+  const now = (totals.since_unix + 40 * 86_400) * 1000;
+  const withBtc = ledger(totals, earnings, effectiveTariff({ electricity_price_per_kwh: 0.2, btc_price: 100000 }, {}), "last_24h", now);
   // 50,000 sat at 100,000 per BTC is 50; electricity 0.5 kWh at 0.2 is 0.1.
   assert.ok(Math.abs(withBtc.earned - 50) < 1e-9);
   assert.ok(Math.abs(withBtc.net - 49.9) < 1e-9);
   assert.equal(withBtc.requests, 12);
-  const withoutBtc = ledger(totals, earnings, effectiveTariff({ electricity_price_per_kwh: 0.2 }, {}), "last_24h");
+  const withoutBtc = ledger(totals, earnings, effectiveTariff({ electricity_price_per_kwh: 0.2 }, {}), "last_24h", now);
   assert.equal(withoutBtc.earnedMsat, 50_000_000);
   assert.equal(withoutBtc.earned, null);
   assert.equal(withoutBtc.net, null);

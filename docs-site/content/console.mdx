@@ -1,9 +1,11 @@
 ---
-title: Energy Page
-description: The console page that shows the snapshot and sets the node's prices against the measured cost.
+title: Console Pages
+description: The Energy page shows the snapshot and sets the node's prices against the measured cost; My node shows the totals and the net.
 ---
 
-# The Energy page
+# Console pages
+
+## The Energy page
 
 The plugin adds an **Energy** page to the node's console, declared in
 [plugin-manifest.json](https://github.com/Mesh-LLM/powermetrics-plugin/blob/main/plugin-manifest.json)
@@ -12,7 +14,9 @@ and drawn by
 It shows the same snapshot that `GET /api/status` carries, refreshed every
 5 s: the board power now, the idle draw, both energy rates, the costs when a
 price is set, and the board power of the last 10 minutes against the idle
-draw. The page reads `/api/status` like any other client and keeps nothing.
+draw. A **Totals** table adds up what the node served over the last day, week
+and month and since the totals began. The page reads `/api/status` like any
+other client and keeps nothing.
 
 ## Setting prices against cost
 
@@ -28,10 +32,28 @@ energy figures show as usual. Each priced model is labelled:
   below the cost with idle included;
 - **Below cost** — every token loses money.
 
+The cost is all put on output tokens. For a model that also sells its input, the
+last two say that input sales are not counted.
+
 The cost is measured across every model the node serves, not per model. The
 comparison needs `--btc-price`; without it the prices show in msat only.
 Other sellers' prices are no longer advertised in the model catalog, so the
 page no longer shows the cheapest one.
+
+## The My node page
+
+[bundle/node.js](https://github.com/Mesh-LLM/powermetrics-plugin/blob/main/bundle/node.js)
+draws a second page, **My node**, with the same totals as one view per period:
+tokens served, energy, what that electricity cost and, once pay-lightning has an
+`earnings` command to report it, what the node earned and the net. What games
+and other programs drew is shown on its own line and never priced.
+
+The net shows only once the totals cover the whole period, and not for all time,
+where the earnings may be older than the totals.
+
+The price per kWh, its currency and the bitcoin price can be set on the page.
+They stay in that browser only. A field never changed there, or cleared, follows
+the plugin's own arguments.
 
 ## What commonly goes wrong
 

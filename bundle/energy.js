@@ -61,7 +61,7 @@ function formatMsat(value) {
 // The answer to pay-lightning's `pricing` command: each priced model and its
 // rates, `{ "<model>": { "output_msat_per_million": n, ... } }`. The host may
 // hand it back as is or as an MCP tool result, so both shapes are read.
-function ownPrices(body) {
+export function ownPrices(body) {
   let pricing = body?.structuredContent ?? body;
   if (Array.isArray(body?.content) && !body.structuredContent) {
     const text = body.content.find((part) => typeof part?.text === "string")?.text;
@@ -74,20 +74,26 @@ function ownPrices(body) {
   if (!pricing || typeof pricing !== "object" || Array.isArray(pricing)) return [];
   return Object.entries(pricing)
     .filter(([, rates]) => typeof rates?.output_msat_per_million === "number")
-    .map(([model, rates]) => ({ model, price: rates.output_msat_per_million }));
+    .map(([model, rates]) => ({
+      model,
+      price: rates.output_msat_per_million,
+      sellsInput: rates.input_msat_per_million > 0,
+    }));
 }
 
 // A price against the two costs in msat: below the cost on top of idle loses
 // money on every token; below the idle-included cost pays only when the
-// machine runs anyway.
-function verdict(price, data, tokens) {
+// machine runs anyway. The cost is all put on output tokens, so a model that
+// sells its input too earns more than this compares.
+export function verdict({ price, sellsInput }, data, tokens) {
   if (price === null) return { text: "Free", color: tokens.foreground };
   if (typeof data?.btc_price !== "number") return { text: "Set --btc-price to compare", color: tokens.foreground };
   const cost = data.cost_msat_per_1m_output_tokens;
   const total = data.cost_msat_per_1m_output_tokens_total;
   if (cost == null) return { text: "Cost known after a request", color: tokens.foreground };
-  if (price < cost) return { text: "Below cost", color: tokens.bad };
-  if (total != null && price < total) return { text: "Pays only if the machine runs anyway", color: tokens.warn };
+  const alone = sellsInput ? ", input sales not counted" : "";
+  if (price < cost) return { text: `Below cost${alone}`, color: sellsInput ? tokens.warn : tokens.bad };
+  if (total != null && price < total) return { text: `Pays only if the machine runs anyway${alone}`, color: tokens.warn };
   return { text: "Above cost", color: tokens.good };
 }
 
@@ -263,7 +269,7 @@ function mountEnergyPage({ element, host }) {
     const head = (text) => cell(text, { fontSize: "0.75rem", fontWeight: "600", opacity: "0.7" });
     const cells = [head("Model"), head("Your price"), head("")];
     for (const row of priceRows) {
-      const { text, color } = verdict(row.price, latest, tokens);
+      const { text, color } = verdict(row, latest, tokens);
       cells.push(
         cell(row.model),
         cell(row.price === null ? "free" : priceText(row.price, latest)),
