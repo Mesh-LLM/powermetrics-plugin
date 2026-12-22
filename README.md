@@ -230,9 +230,14 @@ The windows end now and are built from hourly sums, so they need no time zone.
 The totals are written once a minute to `powermetrics/totals.json` under
 `MESH_LLM_HOME`, or under `~/.mesh-llm` (where the payments plugin keeps its
 ledger). Hours older than 30 days are folded into `all_time`, so the file
-stays small. A file the plugin cannot read is renamed
-`totals.json.unreadable` and new totals start; delete `totals.json` to start
-again on purpose. The Energy page shows them in a Totals table.
+stays small. A file whose content the plugin cannot make sense of is renamed
+`totals.json.unreadable` (then `.unreadable.2` and so on) and new totals start.
+To start again on purpose, delete `totals.json` while the node is stopped: a
+running one would write it again. The Energy page shows them in a Totals table.
+
+One node at a time writes the file. A second one on the same machine shows only
+what it measured itself, then adds what it served to the file once the first
+has stopped.
 
 ## My node page
 

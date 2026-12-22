@@ -16,10 +16,15 @@
 //! began, once a quiet hour follows.
 //!
 //! The file is `powermetrics/totals.json` under `MESH_LLM_HOME`, or under
-//! `~/.mesh-llm` like the payments plugin's ledger. A file that cannot be read
-//! is set aside as `totals.json.unreadable`, never overwritten.
+//! `~/.mesh-llm` like the payments plugin's ledger. A file that makes no sense
+//! is set aside as `totals.json.unreadable`, never overwritten. One process at
+//! a time writes it: a second node on the machine counts in memory, and adds
+//! what it served once the first has ended.
 
+use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
+use std::fs::{File, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const VERSION: u32 = 1;
@@ -164,6 +169,15 @@ impl Amounts {
     fn is_empty(&self) -> bool {
         *self == Amounts::default()
     }
+
+    fn busy_only(&self) -> Self {
+        Self {
+            output_tokens: self.output_tokens,
+            busy_joules: self.busy_joules,
+            busy_seconds: self.busy_seconds,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -241,6 +255,10 @@ pub struct Totals {
     stored: Stored,
     last: Counters,
     unsaved: bool,
+    /// What the file held is in `stored`, and this process may write it.
+    opened: bool,
+    /// Keeps other processes from writing the file as long as this one lives.
+    _lock: Option<File>,
 }
 
 /// One window's totals, as published.
@@ -294,20 +312,52 @@ impl Totals {
     /// Reads the totals at `path`, or starts new ones. `None` keeps them in
     /// memory only.
     pub fn load(path: Option<PathBuf>, now_unix: u64) -> Self {
-        let stored = path
-            .as_deref()
-            .and_then(|path| read(path, now_unix))
-            .unwrap_or_else(|| Stored::new(now_unix));
-        Self {
+        let mut totals = Self {
             path,
-            stored,
+            stored: Stored::new(now_unix),
             last: Counters::default(),
             unsaved: false,
+            opened: false,
+            _lock: None,
+        };
+        if let Err(error) = totals.open() {
+            eprintln!("powermetrics-plugin: totals kept in memory for now: {error:#}");
         }
+        totals
+    }
+
+    /// Takes the file over, adding what was counted before it could be.
+    fn open(&mut self) -> anyhow::Result<()> {
+        if let Some(path) = self.path.as_deref() {
+            let lock = lock(path)?;
+            if let Some(mut stored) = read(path)? {
+                // Whoever held the file counted the idle time meanwhile.
+                stored.older.add(&self.stored.older.busy_only());
+                stored.older_split.add(&Split {
+                    others_idle_joules: 0.0,
+                    ..self.stored.older_split
+                });
+                stored
+                    .hours
+                    .extend(self.stored.hours.iter().map(|kept| Hour {
+                        hour: kept.hour,
+                        amounts: kept.amounts.busy_only(),
+                        split: None,
+                    }));
+                self.stored = stored;
+            }
+            self._lock = lock;
+        }
+        self.opened = true;
+        Ok(())
     }
 
     /// Adds what the meter gained since the previous call to the current hour.
     pub fn record(&mut self, counters: Counters, now_unix: u64) {
+        if !self.opened {
+            // Said once, when loading: this is tried again at every call.
+            let _ = self.open();
+        }
         let gained = Amounts::gained(&self.last, &counters);
         self.last = counters;
         if gained.is_empty() {
@@ -348,7 +398,7 @@ impl Totals {
         let Some(path) = self.path.as_deref() else {
             return true;
         };
-        if !self.unsaved {
+        if !self.unsaved || !self.opened {
             return true;
         }
         let saved = write(path, &self.stored);
@@ -421,42 +471,64 @@ fn window(
     }
 }
 
-/// The stored totals, or `None` to start new ones. A file that exists but
-/// cannot be used is moved aside first, so starting again never destroys it.
-fn read(path: &Path, now_unix: u64) -> Option<Stored> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            eprintln!(
-                "powermetrics-plugin: totals not read from {}: {error}",
-                path.display()
-            );
-            set_aside(path);
-            return None;
-        }
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Fails while another process holds the file. `None` where files can't be
+/// locked: writing it anyway is all that is left.
+fn lock(path: &Path) -> anyhow::Result<Option<File>> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(file) = File::create(beside(path, ".lock")) else {
+        return Ok(None);
     };
-    match serde_json::from_str::<Stored>(&text) {
-        Ok(stored) if stored.version == VERSION && stored.since_unix <= now_unix => Some(stored),
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => bail!("another node writes {}", path.display()),
+        Err(TryLockError::Error(_)) => Ok(None),
+    }
+}
+
+/// The stored totals, or `None` to start new ones. A file whose content makes
+/// no sense is moved aside first, so starting again never destroys it. One that
+/// can't be read or moved right now is an error: it may be whole.
+fn read(path: &Path) -> anyhow::Result<Option<Stored>> {
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    match serde_json::from_slice::<Stored>(&text) {
+        Ok(stored) if stored.version == VERSION => Ok(Some(stored)),
         Ok(_) | Err(_) => {
+            set_aside(path).with_context(|| format!("set aside {}", path.display()))?;
             eprintln!(
                 "powermetrics-plugin: totals in {} not understood, starting new ones",
                 path.display()
             );
-            set_aside(path);
-            None
+            Ok(None)
         }
     }
 }
 
-fn set_aside(path: &Path) {
-    let mut aside = path.as_os_str().to_owned();
-    aside.push(".unreadable");
-    let _ = std::fs::rename(path, PathBuf::from(aside));
+/// Moves the file next to itself, under a name no earlier one has.
+fn set_aside(path: &Path) -> std::io::Result<()> {
+    let mut aside = beside(path, ".unreadable");
+    let mut number = 1;
+    while aside.exists() {
+        number += 1;
+        aside = beside(path, &format!(".unreadable.{number}"));
+    }
+    std::fs::rename(path, aside)
 }
 
 /// Writes next to `path`, then renames over it, so a crash mid-write leaves
-/// the previous totals whole.
+/// the previous totals whole. The new ones reach the disk before the rename
+/// does: a power cut would otherwise leave an empty file under the name.
 fn write(path: &Path, stored: &Stored) -> bool {
     let Some(dir) = path.parent() else {
         return false;
@@ -464,11 +536,14 @@ fn write(path: &Path, stored: &Stored) -> bool {
     let Ok(text) = serde_json::to_string(stored) else {
         return false;
     };
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
+    let temporary = beside(path, ".tmp");
+    let write_whole = || {
+        let mut file = File::create(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    };
     std::fs::create_dir_all(dir).is_ok()
-        && std::fs::write(&temporary, text).is_ok()
+        && write_whole().is_ok()
         && std::fs::rename(&temporary, path).is_ok()
 }
 
@@ -778,11 +853,144 @@ mod tests {
         let mut first = Totals::load(Some(path.clone()), T0);
         first.record(counters(42, 36.0, 1.0, 0.0, 0.0), T0);
         assert!(first.save());
+        drop(first);
         let mut second = Totals::load(Some(path.clone()), T0 + 100);
         second.record(counters(8, 0.0, 0.0, 0.0, 0.0), T0 + 100);
         let payload = second.payload(T0 + 100, None);
         assert_eq!(payload.all_time.output_tokens, 50);
         assert_eq!(payload.since_unix, T0);
+        drop(second);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn two_nodes_on_one_machine_keep_each_others_totals() {
+        let path = scratch("two");
+        let mut first = Totals::load(Some(path.clone()), T0);
+        let mut second = Totals::load(Some(path.clone()), T0);
+        // Both see the same GPU for an hour, and each serves for some of it.
+        first.record(counters(1_000, 36_000.0, 360.0, 32_400.0, 3240.0), T0);
+        second.record(counters(10, 3_600.0, 36.0, 35_640.0, 3564.0), T0);
+        assert!(first.save() && second.save());
+        assert_eq!(second.payload(T0, None).all_time.output_tokens, 10);
+        drop(first);
+        // The first node has ended: the second takes the file over.
+        second.record(counters(15, 3_600.0, 36.0, 35_640.0, 3564.0), T0 + 5);
+        assert!(second.save());
+        drop(second);
+        let third = Totals::load(Some(path.clone()), T0 + 60);
+        let all = third.payload(T0 + 60, None).all_time;
+        assert_eq!(all.output_tokens, 1_015);
+        // The hour's 9 Wh of idle draw are counted once.
+        close(all.energy_wh, 10.0 + 9.0 + 1.0);
+        drop(third);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_node_that_waited_for_weeks_adds_only_its_serving() {
+        let path = scratch("weeks");
+        let first = Totals::load(Some(path.clone()), T0);
+        assert!(write(&path, &Stored::new(T0)));
+        let mut second = Totals::load(Some(path.clone()), T0);
+        // An hour of serving and one at rest, folded before the first ends.
+        second.record(counters(1_000, 36_000.0, 360.0, 0.0, 0.0), T0);
+        second.record(
+            counters(1_000, 36_000.0, 360.0, 36_000.0, 3600.0),
+            T0 + HOUR,
+        );
+        let later = T0 + (KEPT_HOURS + 5) * HOUR;
+        second.record(counters(1_001, 36_000.0, 360.0, 36_000.0, 3600.0), later);
+        assert_eq!(second.stored.hours.len(), 1);
+        drop(first);
+        second.record(counters(1_002, 36_000.0, 360.0, 36_000.0, 3600.0), later);
+        let all = second.payload(later, None).all_time;
+        assert_eq!(all.output_tokens, 1_002);
+        close(all.energy_wh, 10.0);
+        drop(second);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_for_now_is_left_alone() {
+        let path = scratch("busy");
+        // Opening a directory fails like a file a backup holds.
+        std::fs::create_dir_all(&path).unwrap();
+        let mut totals = Totals::load(Some(path.clone()), T0);
+        totals.record(counters(1, 0.0, 0.0, 0.0, 0.0), T0);
+        assert!(totals.save());
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
+        let mut earlier = Stored::new(T0);
+        earlier.older.output_tokens = 500;
+        assert!(write(&path, &earlier));
+        totals.record(counters(3, 0.0, 0.0, 0.0, 0.0), T0 + 5);
+        assert_eq!(totals.payload(T0 + 5, None).all_time.output_tokens, 503);
+        drop(totals);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unreadable_file_that_cannot_be_moved_yet_is_not_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = scratch("held");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not json").unwrap();
+        // Held by a program that lets others read it, but not rename it.
+        let held = File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let mut totals = Totals::load(Some(path.clone()), T0);
+        drop(held);
+        totals.record(counters(1, 0.0, 0.0, 0.0, 0.0), T0);
+        assert!(totals.save());
+        assert_eq!(
+            std::fs::read_to_string(beside(&path, ".unreadable")).unwrap(),
+            "not json"
+        );
+        drop(totals);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn every_unreadable_file_is_kept() {
+        let path = scratch("twice");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for text in ["six months", "two minutes"] {
+            std::fs::write(&path, text).unwrap();
+            drop(Totals::load(Some(path.clone()), T0));
+        }
+        for (suffix, text) in [
+            (".unreadable", "six months"),
+            (".unreadable.2", "two minutes"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(beside(&path, suffix)).unwrap(),
+                text
+            );
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_clock_behind_the_totals_does_not_put_them_aside() {
+        let path = scratch("clock");
+        let mut totals = Totals::load(Some(path.clone()), T0);
+        totals.record(counters(42, 0.0, 0.0, 0.0, 0.0), T0);
+        assert!(totals.save());
+        drop(totals);
+        // A machine whose battery is flat starts years in the past.
+        let mut early = Totals::load(Some(path.clone()), T0 - 40_000 * HOUR);
+        early.record(counters(1, 0.0, 0.0, 0.0, 0.0), T0 - 40_000 * HOUR);
+        early.record(counters(2, 0.0, 0.0, 0.0, 0.0), T0 + 60);
+        let payload = early.payload(T0 + 60, None);
+        assert_eq!(payload.all_time.output_tokens, 44);
+        assert_eq!(payload.last_24h.output_tokens, 43);
+        assert_eq!(payload.since_unix, T0);
+        drop(early);
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
@@ -792,14 +1000,13 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "not json").unwrap();
         let mut totals = Totals::load(Some(path.clone()), T0);
-        let mut aside = path.as_os_str().to_owned();
-        aside.push(".unreadable");
         assert_eq!(
-            std::fs::read_to_string(PathBuf::from(aside)).unwrap(),
+            std::fs::read_to_string(beside(&path, ".unreadable")).unwrap(),
             "not json"
         );
         totals.record(counters(1, 0.0, 0.0, 0.0, 0.0), T0);
         assert!(totals.save());
+        drop(totals);
         assert_eq!(
             Totals::load(Some(path.clone()), T0)
                 .payload(T0, None)
