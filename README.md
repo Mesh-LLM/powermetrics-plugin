@@ -33,10 +33,13 @@ plugin's:
 - `idle_watts`: the node's GPU draw while nothing runs, once 5 s of idle time
   are measured;
 - `wh_per_1k_output_tokens`: the energy each 1,000 output tokens add on top of
-  that idle draw, and `wh_per_1k_output_tokens_total` including it;
+  that idle draw, and `wh_per_1k_output_tokens_total` including it. Embeddings,
+  reranking and speech synthesis are left out of both: they use energy but
+  produce no output tokens;
 - `output_tokens`, `busy_seconds`, `idle_seconds`: what the rates are made of;
 - `source` and `last_reading_unix_ns`, so a sensor that went quiet shows even
-  while the snapshot is fresh, and `watts`, that last reading;
+  while the snapshot is fresh, and `watts`, that last reading, `null` once it
+  is more than 15 s old;
 - `lost_events`: observation events the host dropped while this plugin read
   too slowly. The work running through a loss is left out of the rates.
 

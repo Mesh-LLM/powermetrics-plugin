@@ -37,6 +37,8 @@ use tokio::sync::mpsc;
 
 const NAME: &str = "powermetrics-plugin";
 const PUBLISH_EVERY: Duration = Duration::from_secs(5);
+/// Past this, the last reading no longer says what the GPUs draw now.
+const READING_STALE_AFTER: Duration = Duration::from_secs(15);
 /// The running totals are written once a minute: a crash loses at most that.
 const SAVE_EVERY_PUBLISHES: u32 = 12;
 
@@ -46,7 +48,8 @@ struct Snapshot {
     /// When the last reading was taken, Unix nanoseconds: a sensor that went
     /// quiet shows here, whatever the host's freshness says.
     last_reading_unix_ns: Option<u64>,
-    /// That last reading: board power summed over the GPUs, in watts.
+    /// That last reading: board power summed over the GPUs, in watts. `None`
+    /// once it is too old to be the current draw.
     watts: Option<f64>,
     /// Events the host dropped while this plugin read too slowly; the work
     /// running through a loss is left out of the rates.
@@ -66,6 +69,13 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+/// The last reading's watts, unless it is too old at `now` (Unix nanoseconds).
+fn current_watts(last_reading: Option<sampler::Reading>, now: u64) -> Option<f64> {
+    let (at, watts) = last_reading?;
+    let age = Duration::from_nanos(now.saturating_sub(at));
+    (age <= READING_STALE_AFTER).then_some(watts)
+}
+
 async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>) {
     let (readings_tx, mut readings) = mpsc::unbounded_channel();
     sampler::start(readings_tx);
@@ -80,7 +90,6 @@ async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>)
     settler.start_from(feed.snapshot());
     let mut source = None;
     let mut last_reading = None;
-    let mut last_watts = None;
     let mut lost_events = 0;
     let mut publish = tokio::time::interval(PUBLISH_EVERY);
     let mut totals = totals::Totals::load(totals::default_path(), unix_now());
@@ -89,6 +98,7 @@ async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>)
         tokio::select! {
             item = feed.next() => match item {
                 Some(InferenceObservationItem::Batch(batch)) => {
+                    settler.align_clock(batch.watermark_unix_ns, sampler::unix_now_ns());
                     lost_events += batch.loss.as_ref().map_or(0, |loss| loss.lost_events);
                     settler.batch(batch);
                 }
@@ -109,8 +119,7 @@ async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>)
             },
             Some((name, (at, watts))) = readings.recv() => {
                 source = Some(name);
-                last_reading = Some(at);
-                last_watts = Some(watts);
+                last_reading = Some((at, watts));
                 settler.reading(at, watts);
             }
             _ = publish.tick() => {
@@ -126,8 +135,8 @@ async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>)
                 let Some(source) = source else { continue };
                 let energy = settler.meter.status(source);
                 let snapshot = Snapshot {
-                    last_reading_unix_ns: last_reading,
-                    watts: last_watts,
+                    last_reading_unix_ns: last_reading.map(|(at, _)| at),
+                    watts: current_watts(last_reading, sampler::unix_now_ns()),
                     lost_events,
                     cost: tariff.as_ref().map(|tariff| tariff.cost(&energy)),
                     totals: totals.payload(now, tariff.as_ref()),
@@ -214,6 +223,14 @@ mod tests {
             energy,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn an_old_reading_is_not_the_current_power() {
+        const S: u64 = 1_000_000_000;
+        assert_eq!(current_watts(None, 100 * S), None);
+        assert_eq!(current_watts(Some((100 * S, 42.0)), 115 * S), Some(42.0));
+        assert_eq!(current_watts(Some((100 * S, 42.0)), 116 * S), None);
     }
 
     #[test]

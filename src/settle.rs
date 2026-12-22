@@ -4,11 +4,28 @@
 //! Unix nanoseconds on the same machine. An interval is only settled once the
 //! feed's watermark has passed it: an event that arrives late can then still
 //! land in the interval it belongs to, and nothing already counted changes.
+//!
+//! The host's clock is its start time plus a monotonic clock, so the two drift
+//! apart when the machine sleeps or the system time is set. Each batch says
+//! what time it is for the host, and readings are moved onto that clock.
 
 use crate::meter::EnergyMeter;
 use mesh_llm_plugin::proto;
 use proto::inference_observation_event::Kind;
 use std::collections::VecDeque;
+
+/// A batch normally arrives well within this of its watermark. Further apart,
+/// the clocks no longer agree.
+const CLOCK_STEP_NS: i64 = 5_000_000_000;
+
+/// Whether an operation's output tokens are what its energy went into.
+fn generates_text(operation: i32) -> bool {
+    use proto::InferenceOperation as Op;
+    !matches!(
+        Op::try_from(operation),
+        Ok(Op::Embeddings | Op::Rerank | Op::AudioSpeech)
+    )
+}
 
 #[derive(Default)]
 pub struct Settler {
@@ -22,13 +39,25 @@ pub struct Settler {
     /// Local models are being served: readings before that are not the node's
     /// serving draw.
     serving: bool,
+    /// What to add to this process's clock to get the host's.
+    host_offset_ns: i64,
 }
 
 impl Settler {
+    /// The host's clock read `host` when this process's read `here`.
+    pub fn align_clock(&mut self, host: u64, here: u64) {
+        let offset = i64::try_from(i128::from(host) - i128::from(here)).unwrap_or_default();
+        if offset.abs_diff(self.host_offset_ns) > CLOCK_STEP_NS.unsigned_abs() {
+            self.host_offset_ns = offset;
+            // Taken around the step, so on neither clock for certain.
+            self.readings.clear();
+        }
+    }
+
     /// Where the feed starts, or starts again after a loss.
     pub fn start_from(&mut self, snapshot: &proto::InferenceObservationSnapshot) {
         self.serving |= !snapshot.ready_models.is_empty();
-        self.meter.running_since_unknown(
+        self.meter.resync(
             snapshot
                 .active
                 .iter()
@@ -38,8 +67,10 @@ impl Settler {
         self.settle();
     }
 
-    /// One power reading, summed over the GPUs, at `at` Unix nanoseconds.
+    /// One power reading, summed over the GPUs, at `at` Unix nanoseconds on
+    /// this process's clock.
     pub fn reading(&mut self, at: u64, watts: f64) {
+        let at = at.saturating_add_signed(self.host_offset_ns);
         self.readings.push_back((at, watts));
         self.settle();
     }
@@ -96,7 +127,12 @@ impl Settler {
         let execution = event.execution_id;
         let seconds = self.seconds(event.at_unix_ns);
         match event.kind {
-            Some(Kind::Started(_)) => self.meter.request_started(execution, seconds),
+            Some(Kind::Started(started)) => {
+                self.meter.request_started(execution, seconds);
+                if !generates_text(started.operation) {
+                    self.meter.leave_out_of_rates(&execution);
+                }
+            }
             Some(Kind::ComputeFinished(_)) => self.meter.compute_finished(&execution),
             Some(Kind::Usage(usage)) => {
                 self.meter
@@ -156,11 +192,82 @@ mod tests {
     }
 
     fn started() -> Kind {
+        started_as(proto::InferenceOperation::ChatCompletion)
+    }
+
+    fn started_as(operation: proto::InferenceOperation) -> Kind {
         Kind::Started(proto::InferenceExecutionStarted {
             model: "qwen".into(),
-            operation: proto::InferenceOperation::ChatCompletion as i32,
+            operation: operation as i32,
             streaming: false,
         })
+    }
+
+    /// Ten seconds of `operation` at 110 W, reporting `tokens` output tokens.
+    fn run(settler: &mut Settler, id: u64, from: u64, kind: Kind, tokens: u32) {
+        for second in from + 1..=from + 10 {
+            settler.reading(T0 + second * S, 110.0);
+        }
+        let end = T0 + (from + 9) * S + S / 2;
+        settler.batch(batch(
+            vec![
+                event(id * 3, T0 + from * S, id, kind),
+                event(id * 3 + 1, end, id, usage(tokens)),
+                event(id * 3 + 2, end, id, ended()),
+            ],
+            T0 + (from + 10) * S,
+        ));
+    }
+
+    #[test]
+    fn an_embedding_does_not_raise_the_energy_per_output_token() {
+        let mut settler = serving();
+        for second in 0..=10 {
+            settler.reading(T0 + second * S, 10.0);
+        }
+        run(&mut settler, 1, 10, started(), 1_000);
+        let before = settler.meter.status("t");
+        assert!(before.wh_per_1k_output_tokens_total.is_some());
+        let embedding = started_as(proto::InferenceOperation::Embeddings);
+        run(&mut settler, 2, 20, embedding, 0);
+        let after = settler.meter.status("t");
+        assert_eq!(
+            after.wh_per_1k_output_tokens_total,
+            before.wh_per_1k_output_tokens_total
+        );
+        assert_eq!(after.busy_seconds, before.busy_seconds + 10.0);
+    }
+
+    #[test]
+    fn readings_follow_the_host_when_this_clock_jumps_ahead() {
+        const SLEPT: u64 = 3 * 3_600 * S;
+        let mut settler = serving();
+        for second in 0..=10 {
+            settler.reading(T0 + second * S, 10.0);
+        }
+        settler.align_clock(T0 + 10 * S, T0 + 10 * S);
+        settler.batch(batch(Vec::new(), T0 + 10 * S));
+        // The machine slept: this clock moved on by three hours, the host's
+        // did not. One reading arrives before the host says so.
+        settler.reading(T0 + SLEPT + 11 * S, 10.0);
+        settler.align_clock(T0 + 11 * S, T0 + SLEPT + 11 * S);
+        for second in 12..=20 {
+            settler.reading(T0 + SLEPT + second * S, 110.0);
+        }
+        settler.batch(batch(
+            vec![event(1, T0 + 12 * S + S / 2, 1, started())],
+            T0 + 20 * S,
+        ));
+        let status = settler.meter.status("t");
+        assert_eq!(status.idle_seconds, 12.0);
+        assert_eq!(status.busy_seconds, 8.0);
+    }
+
+    #[test]
+    fn an_ordinary_delivery_delay_does_not_move_the_readings() {
+        let mut settler = serving();
+        settler.align_clock(T0, T0 + 2 * S);
+        assert_eq!(settler.host_offset_ns, 0);
     }
 
     fn ended() -> Kind {

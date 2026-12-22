@@ -32,8 +32,8 @@ struct RequestEnergy {
     seconds: f64,
     /// Output tokens, from whichever event reports them first.
     tokens: Option<u64>,
-    /// Part of its run was not measured: a sampling gap, or no recent sample
-    /// when it started or ended.
+    /// Not to be rated: part of its run was not measured (a sampling gap, or
+    /// no recent sample when it started or ended), or it generates no text.
     unmeasured: bool,
     /// The backend is still computing for it.
     computing: bool,
@@ -163,6 +163,10 @@ impl EnergyMeter {
     /// does; with no recent sample, none may come, and it is left out.
     pub fn request_closed(&mut self, request: &ExecutionId, seconds: f64) {
         let measured = self.sampled_recently(seconds);
+        self.close(request, measured);
+    }
+
+    fn close(&mut self, request: &ExecutionId, measured: bool) {
         let Some(energy) = self.requests.get_mut(request) else {
             return;
         };
@@ -172,6 +176,14 @@ impl EnergyMeter {
         if !measured || !self.active.contains(request) {
             self.active.remove(request);
             self.rate(request);
+        }
+    }
+
+    /// `request` generates no text (an embedding, for one): its energy counts
+    /// in the totals but says nothing about what an output token costs.
+    pub fn leave_out_of_rates(&mut self, request: &ExecutionId) {
+        if let Some(energy) = self.requests.get_mut(request) {
+            energy.unmeasured = true;
         }
     }
 
@@ -243,16 +255,26 @@ impl EnergyMeter {
         }
     }
 
-    /// Executions a feed snapshot says are running, which this meter may not
-    /// have seen start: they make intervals busy, but are never rated.
-    pub fn running_since_unknown(
-        &mut self,
-        executions: impl IntoIterator<Item = (ExecutionId, bool)>,
-    ) {
-        for (execution, computing) in executions {
+    /// Every execution a feed snapshot says is running, and whether it still
+    /// computes. This meter may not have seen them start: they make intervals
+    /// busy, but are never rated. A request the snapshot no longer has ended
+    /// while events were lost: its end will never arrive, so it is closed here.
+    pub fn resync(&mut self, executions: impl IntoIterator<Item = (ExecutionId, bool)>) {
+        let running: HashMap<ExecutionId, bool> = executions.into_iter().collect();
+        let ended: Vec<ExecutionId> = self
+            .requests
+            .iter()
+            .filter(|(request, energy)| !energy.closed && !running.contains_key(request))
+            .map(|(request, _)| *request)
+            .collect();
+        for request in ended {
+            self.leave_out_of_rates(&request);
+            self.close(&request, true);
+        }
+        for (execution, computing) in running {
             let energy = self.requests.entry(execution).or_default();
             energy.unmeasured = true;
-            energy.computing |= computing;
+            energy.computing = computing;
             if computing {
                 self.active.insert(execution);
             }
@@ -467,10 +489,41 @@ mod tests {
     }
 
     #[test]
+    fn a_request_whose_end_was_lost_does_not_stay_running() {
+        let mut meter = meter_with_a_rate();
+        let before = meter.status(SOURCE);
+        meter.request_started(77, 20.5);
+        samples(&mut meter, 21, 25, 110.0);
+        // The snapshot after the loss no longer has 77.
+        meter.lose_track_of_running();
+        meter.resync([]);
+        samples(&mut meter, 26, 36, 10.0);
+        assert!(meter.requests.is_empty() && meter.active.is_empty());
+        let after = meter.status(SOURCE);
+        // Busy through the interval it was found gone in, idle after that.
+        assert_eq!(after.busy_seconds, before.busy_seconds + 6.0);
+        assert_eq!(after.idle_seconds, before.idle_seconds + 10.0);
+        assert_eq!(after.output_tokens, before.output_tokens);
+    }
+
+    #[test]
+    fn a_snapshot_says_when_a_running_request_stopped_computing() {
+        let mut meter = EnergyMeter::default();
+        samples(&mut meter, 0, 10, 10.0);
+        meter.request_started(5, 10.0);
+        meter.lose_track_of_running();
+        meter.resync([(5, false)]);
+        samples(&mut meter, 11, 20, 10.0);
+        let status = meter.status(SOURCE);
+        assert_eq!(status.busy_seconds, 1.0);
+        assert_eq!(status.idle_seconds, 19.0);
+    }
+
+    #[test]
     fn executions_from_a_snapshot_keep_the_node_busy_but_are_never_rated() {
         let mut meter = EnergyMeter::default();
         samples(&mut meter, 0, 10, 10.0);
-        meter.running_since_unknown([(5, true)]);
+        meter.resync([(5, true)]);
         samples(&mut meter, 11, 15, 110.0);
         meter.tokens_completed(5, 500);
         meter.request_closed(&5, 15.5);
