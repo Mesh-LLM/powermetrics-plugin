@@ -63,6 +63,14 @@ struct Snapshot {
     totals: totals::TotalsPayload,
 }
 
+/// After the machine slept, publishes go on from now: the host refuses more
+/// than one a second, so making up for hours of them only fills its log.
+fn publish_ticks() -> tokio::time::Interval {
+    let mut ticks = tokio::time::interval(PUBLISH_EVERY);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticks
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -91,7 +99,7 @@ async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>)
     let mut source = None;
     let mut last_reading = None;
     let mut lost_events = 0;
-    let mut publish = tokio::time::interval(PUBLISH_EVERY);
+    let mut publish = publish_ticks();
     let mut totals = totals::Totals::load(totals::default_path(), unix_now());
     let mut publishes_since_save = 0;
     loop {
@@ -224,6 +232,14 @@ mod tests {
             energy,
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn publishes_missed_while_the_machine_slept_are_skipped() {
+        assert_eq!(
+            publish_ticks().missed_tick_behavior(),
+            tokio::time::MissedTickBehavior::Skip
+        );
     }
 
     #[test]
