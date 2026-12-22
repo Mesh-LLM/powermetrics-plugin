@@ -48,6 +48,24 @@ twice, an unknown flag, or a malformed value stops the plugin at startup.
 | `electricity_price_per_kwh` / `currency` | Present only with a tariff |
 | `cost_per_1m_output_tokens` / `cost_per_1m_output_tokens_total` | Cost floors; follow the energy rates, so `null` until those are measured |
 | `btc_price` / `cost_msat_per_1m_output_tokens` / `cost_msat_per_1m_output_tokens_total` | Present only with `--btc-price`; same costs in msat |
+| `totals` | What the node served, kept across restarts; see below |
+
+### Totals (`data.totals`)
+
+`since_unix` is when the totals began. `last_24h`, `last_7d`, `last_30d` and
+`all_time` each carry:
+
+| Field | Meaning |
+| --- | --- |
+| `output_tokens` | Output tokens of every request that ended, unrated ones included |
+| `serving_wh` | The node's GPU energy while requests ran, idle draw included |
+| `energy_wh` | The node's GPU energy over every measured hour, serving and idle |
+| `other_programs_wh` | What games and other programs drew on the same GPU; in none of the other figures |
+| `serving_above_idle_wh` | What serving added on top of the idle draw; `null` until a quiet minute is measured |
+| `cost` / `cost_above_idle` | Present only with a tariff: the price of `energy_wh`, and of `serving_above_idle_wh` |
+
+They are written once a minute to `powermetrics/totals.json` under
+`MESH_LLM_HOME`, or under `~/.mesh-llm`.
 
 The envelope around `data` (`schema_version` 1, `state`,
 `received_at_unix_ms`, `fresh_until_unix_ms`) is the host's. The plugin

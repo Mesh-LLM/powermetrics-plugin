@@ -20,11 +20,12 @@ const MSAT_PER_BTC = 1e11;
 const EASE = "cubic-bezier(0.16, 1, 0.3, 1)";
 const MOTION_MS = 700;
 
+// Each with its length in hours, where it has one.
 export const WINDOWS = [
-  ["last_24h", "24 hours"],
-  ["last_7d", "7 days"],
-  ["last_30d", "30 days"],
-  ["all_time", "All time"],
+  ["last_24h", "24 hours", 24],
+  ["last_7d", "7 days", 7 * 24],
+  ["last_30d", "30 days", 30 * 24],
+  ["all_time", "All time", null],
 ];
 
 const moduleRegistration = {
@@ -90,14 +91,33 @@ export function effectiveTariff(data, saved) {
   };
 }
 
+// What this browser keeps once the owner changed the field `name` to `text`.
+// The other fields may only be showing the plugin's prices: kept too, those
+// would stay on the page after the plugin's own ones change.
+export function typed(saved, name, text) {
+  const value = text.trim();
+  const kept = name === "currency" ? value.toUpperCase() : Number(value);
+  return { ...saved, [name]: value === "" ? undefined : kept };
+}
+
+// Whether the totals and the earnings of a window are about the same time.
+// Totals that began inside it miss part of its electricity, and nothing says
+// when the earnings of all time began.
+function covered(totals, key, nowMs) {
+  const hours = WINDOWS.find(([name]) => name === key)?.[2] ?? null;
+  const since = finite(totals.since_unix);
+  return hours !== null && since !== null && since * 1000 <= nowMs - hours * 3600 * 1000;
+}
+
 // Below this, what other programs drew is not worth a line on the page.
 const OTHERS_SHOWN_WH = 1;
 
 // One window as the page shows it. Electricity covers every measured hour of
 // the node, serving and idle, as the plugin's own `cost` does; what games and
-// other programs drew on the same GPU is `otherWh`, never priced. The net needs both the
-// earnings and a bitcoin price to put them in the electricity's currency.
-export function ledger(totals, earnings, tariff, key) {
+// other programs drew on the same GPU is `otherWh`, never priced. The net needs the
+// earnings, a bitcoin price to put them in the electricity's currency, and
+// totals as old as the window.
+export function ledger(totals, earnings, tariff, key, nowMs = Date.now()) {
   const window = totals?.[key];
   if (!window) return null;
   const energyWh = Math.max(0, finite(window.energy_wh) ?? 0);
@@ -119,7 +139,8 @@ export function ledger(totals, earnings, tariff, key) {
     earnedMsat: earned ? earned.msat : null,
     requests: earned ? earned.requests : null,
     earned: earnedValue,
-    net: earnedValue !== null && cost !== null ? earnedValue - cost : null,
+    priced: earnedValue !== null && cost !== null,
+    net: earnedValue !== null && cost !== null && covered(totals, key, nowMs) ? earnedValue - cost : null,
   };
 }
 
@@ -339,7 +360,7 @@ function mountNodePage({ element, host }) {
     });
     input.name = name;
     for (const [key, value] of Object.entries(attributes)) if (key !== "width") input.setAttribute(key, value);
-    input.addEventListener("change", () => save());
+    input.addEventListener("change", () => save(input));
     wrap.append(input);
     settings.append(wrap);
     return input;
@@ -382,14 +403,8 @@ function mountNodePage({ element, host }) {
     reset.style.visibility = tariff.local ? "visible" : "hidden";
   }
 
-  function save() {
-    const number = (input) => (input.value.trim() === "" ? undefined : Number(input.value));
-    saved = {
-      ...saved,
-      pricePerKwh: number(kwhInput),
-      btcPrice: number(btcInput),
-      currency: currencyInput.value.trim().toUpperCase() || undefined,
-    };
+  function save(input) {
+    saved = typed(saved, input.name, input.value);
     store(saved);
     fillInputs();
     paint();
@@ -470,7 +485,11 @@ function mountNodePage({ element, host }) {
         row.earnedMsat == null ? "Nothing sold" : row.earned != null ? sats(row.earnedMsat) : "Set a bitcoin price to compare";
       tween(figure.net, row.net, (value) => money(value, currency));
       figure.net.value.style.color = row.net == null ? tokens.foreground : row.net >= 0 ? tokens.good : tokens.bad;
-      figure.net.detail.textContent = row.net == null ? "Needs both prices" : "Earned minus electricity";
+      figure.net.detail.textContent =
+        row.net != null ? "Earned minus electricity"
+        : !row.priced ? "Needs both prices"
+        : chosen === "all_time" ? "Earnings may be older than the totals"
+        : "Totals are younger than this period";
     }
 
     // Energy bar: the share above idle in the accent colour, the rest muted.
@@ -486,7 +505,7 @@ function mountNodePage({ element, host }) {
       ? `Not counted here: ${energy(row.otherWh)} that games and other programs drew on the same GPU`
       : "";
 
-    const balance = earningsKnown && row.earned != null && row.cost != null;
+    const balance = earningsKnown && row.net != null;
     for (const node of [balanceLabel, balanceTrack]) node.style.display = balance ? "" : "none";
     if (balance) {
       const top = Math.max(row.earned, row.cost);

@@ -192,6 +192,9 @@ energy figures show as usual:
   the cost with idle included;
 - **Below cost**: every token loses money.
 
+The cost is all put on output tokens. For a model that also sells its input, the
+last two say that input sales are not counted.
+
 Other sellers' prices are no longer advertised in the model catalog, so the
 page no longer shows the cheapest one. The cost is measured across every model
 the node serves, not per model, and the comparison needs `--btc-price`; without
@@ -234,13 +237,15 @@ again on purpose. The Energy page shows them in a Totals table.
 The plugin also adds a My node page that reads the totals as one view per
 period (24 hours, 7 days, 30 days, all time): tokens served, energy, what that
 electricity cost and, when pay-lightning can report it, what the node earned
-and the net. A bar splits the energy between serving above the idle draw and
-the rest, and a second one sets the earnings against the electricity. What
-games and other programs drew is shown on its own line and never priced.
+and the net. The net shows only once the totals cover the whole period, and not
+for all time, where the earnings may be older than the totals. A bar splits the
+energy between serving above the idle draw and the rest, and a second one sets
+the earnings against the electricity when there is a net. What games and other
+programs drew is shown on its own line and never priced.
 
 The price per kWh, its currency and the bitcoin price can be set on the page.
-They stay in that browser only and fall back to the plugin's
-`--electricity-price-per-kwh`, `--currency` and `--btc-price` when cleared.
+They stay in that browser only. A field never changed there, or cleared, follows
+the plugin's `--electricity-price-per-kwh`, `--currency` and `--btc-price`.
 
 Earnings come from pay-lightning's `earnings` command, proposed in
 Mesh-LLM/ln-payments-plugin#52 and not released yet. The page asks for it every
