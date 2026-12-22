@@ -30,8 +30,9 @@ and shows it in the node's `GET /api/status`:
 The figures above are an example. The envelope is the host's; `data` is this
 plugin's:
 
-- `idle_watts`: the node's GPU draw while nothing runs, once 5 s of idle time
-  are measured;
+- `idle_watts`: the node's GPU draw while nothing uses it: the lowest hourly
+  mean within a day, kept across restarts. Until a first quiet minute is
+  measured, the mean while no request ran, from 5 s on;
 - `wh_per_1k_output_tokens`: the energy each 1,000 output tokens add on top of
   that idle draw, and `wh_per_1k_output_tokens_total` including it. Embeddings,
   reranking and speech synthesis are left out of both: they use energy but
@@ -73,9 +74,20 @@ any part of it, and idle otherwise; concurrent executions share a busy
 interval's energy. Readings start counting once a local model is served, so the
 idle draw is the node's with a model loaded.
 
+The sensor reads the whole GPU, so a game played on the same machine is in it.
+While the node has nothing to do, it only costs that idle draw: an hour that
+drew more than 10 W above it (or half of it, on a machine that idles above
+20 W) was used by another program, and the excess is counted apart. While the
+node serves, the other program is taken to go on drawing what it drew in the
+rest of the hour. This works from power alone, on every supported GPU, so it is
+an estimate: a program that only runs while the node serves counts as the
+node's. The 30 s after a request, when the GPU still holds its clocks up, are
+never put on another program.
+
 An execution's tokens only count with its share of the busy energy, and only
 when its whole run was measured: a sampling gap longer than 10 s, a reading
-missing at its start or end, or a loss in the feed leaves it out. Readings and
+missing at its start or end, a loss in the feed, or another program using the
+GPU when it started leaves it out. Readings and
 events are applied in time order, and an interval is settled only once the
 feed's watermark has passed it, so a late event still lands in the interval it
 belongs to.
@@ -197,10 +209,14 @@ cargo run -- --print-package-manifest > plugin-manifest.json
 
 `data.totals` adds up what the node served, kept across restarts of the node
 or the plugin: `last_24h`, `last_7d`, `last_30d` and `all_time`, each with
-`output_tokens`, `serving_wh` (GPU energy while requests ran, idle draw
-included), `energy_wh` (every measured hour, serving and idle) and
-`serving_above_idle_wh` (what serving added to a machine that runs anyway,
-`null` until the window holds some idle time). With a tariff, `cost` prices
+`output_tokens`, `serving_wh` (the node's GPU energy while requests ran, idle
+draw included), `energy_wh` (every measured hour of the node, serving and
+idle), `other_programs_wh` (what games and other programs drew on the same GPU,
+in none of the other figures) and `serving_above_idle_wh` (what serving added
+to a machine that runs anyway, `null` until a quiet minute is measured). The
+split between the node and other programs is worked out again from the hourly
+sums each time, so a game that was on before the first quiet hour is sorted out
+once that hour comes. With a tariff, `cost` prices
 `energy_wh` and `cost_above_idle` prices `serving_above_idle_wh`.
 `since_unix` is when the totals began. Tokens here count every request that
 ended, including the ones left out of the per-token rates above.
@@ -219,7 +235,8 @@ The plugin also adds a My node page that reads the totals as one view per
 period (24 hours, 7 days, 30 days, all time): tokens served, energy, what that
 electricity cost and, when pay-lightning can report it, what the node earned
 and the net. A bar splits the energy between serving above the idle draw and
-the rest, and a second one sets the earnings against the electricity.
+the rest, and a second one sets the earnings against the electricity. What
+games and other programs drew is shown on its own line and never priced.
 
 The price per kWh, its currency and the bitcoin price can be set on the page.
 They stay in that browser only and fall back to the plugin's

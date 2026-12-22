@@ -39,7 +39,7 @@ twice, an unknown flag, or a malformed value stops the plugin at startup.
 | `source` | Where readings come from: `nvidia-smi`, `macmon`, `adlx`, `adlx-apu`, `amdgpu`, or `amdgpu-apu` |
 | `watts` | The last reading: board power summed over the GPUs |
 | `last_reading_unix_ns` | When that reading was taken (Unix ns) — a sensor that went quiet shows even while the snapshot is fresh |
-| `idle_watts` | Mean board power while nothing ran; `null` until 5 s of idle time is measured |
+| `idle_watts` | Board power while nothing uses the GPU: the lowest hourly mean within a day, or until a first quiet minute the mean while no request ran; `null` until 5 s of idle time is measured |
 | `wh_per_1k_output_tokens` | Energy per 1,000 output tokens on top of the idle draw; `null` until measured requests have tokens |
 | `wh_per_1k_output_tokens_total` | The same rate including the idle draw during requests |
 | `output_tokens` | Output tokens of the requests whose whole run was measured |
@@ -62,6 +62,8 @@ power reading.
 | Freshness window | 15 s (3 × publish interval) | `src/main.rs` |
 | Sampling-gap limit | 10 s (`MAX_SAMPLE_GAP_SECONDS`) — a longer gap leaves an unmeasured hole | `src/meter.rs` |
 | Minimum idle time for `idle_watts` | 5 s (`MIN_IDLE_SECONDS`) | `src/meter.rs` |
+| Settling time after work | 30 s (`SETTLE_SECONDS`), never put on another program | `src/meter.rs` |
+| Idle drift that stays the node's | 10 W, or half the idle draw if more (`IDLE_DRIFT_WATTS`) | `src/totals.rs` |
 | Status schema | 1 (`plugin_status(1)`) | `src/main.rs` |
 
 ## Hosting
