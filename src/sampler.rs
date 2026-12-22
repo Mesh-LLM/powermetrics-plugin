@@ -5,10 +5,10 @@
 //! One `nvidia-smi` process streams a reading per GPU every second, and each
 //! round is summed into one reading for the node. A round only counts when
 //! every GPU in it reports power: a partial sum would understate the node, so
-//! a round where a GPU misses its reading is skipped. A board that never
-//! reports power (Jetson's integrated GPU answers `[N/A]`) stops the sampler
-//! after its first round, and so does a macOS VM, whose GPU reads 0 W. An
-//! `nvidia-smi` that stops after it measured (killed, or lost in a driver
+//! a round where a GPU misses its reading or drops out is skipped. A board
+//! that never reports power (Jetson's integrated GPU answers `[N/A]`) stops the
+//! sampler after its first round, and so does a macOS VM, whose GPU reads 0 W.
+//! An `nvidia-smi` that stops after it measured (killed, or lost in a driver
 //! reset) is started again, so the readings and the running totals resume.
 
 #[cfg(windows)]
@@ -44,7 +44,8 @@ fn parse_power_line(line: &str) -> Option<(u32, Option<f64>)> {
 #[derive(Debug)]
 struct PowerRound {
     gpus: usize,
-    seen: usize,
+    /// The GPUs read so far, by index.
+    seen: Vec<u32>,
     watts: f64,
     missing: bool,
 }
@@ -60,19 +61,24 @@ impl PowerRound {
     fn new(gpus: usize) -> Self {
         Self {
             gpus,
-            seen: 0,
+            seen: Vec::new(),
             watts: 0.0,
             missing: false,
         }
     }
 
-    fn push(&mut self, watts: Option<f64>) -> Pushed {
-        self.seen += 1;
+    fn push(&mut self, gpu: u32, watts: Option<f64>) -> Pushed {
+        // Back to a GPU already read: another one has no line of its own any
+        // more, as when it is lost. The round it is missing from is dropped.
+        if self.seen.contains(&gpu) {
+            *self = Self::new(self.gpus);
+        }
+        self.seen.push(gpu);
         match watts {
             Some(watts) => self.watts += watts,
             None => self.missing = true,
         }
-        if self.seen < self.gpus {
+        if self.seen.len() < self.gpus {
             return Pushed::Pending;
         }
         let total = (!self.missing).then_some(self.watts);
@@ -90,10 +96,10 @@ async fn read_rounds<R: AsyncBufRead + Unpin>(
     let mut round = PowerRound::new(gpus);
     let mut measured = false;
     while let Some(line) = lines.next_line().await? {
-        let Some((_, watts)) = parse_power_line(&line) else {
+        let Some((gpu, watts)) = parse_power_line(&line) else {
             continue;
         };
-        match round.push(watts) {
+        match round.push(gpu, watts) {
             Pushed::Pending => {}
             Pushed::Complete(Some(total)) => {
                 measured = true;
@@ -185,7 +191,7 @@ mod nvidia {
         };
         let gpus = String::from_utf8_lossy(&listing.stdout)
             .lines()
-            .filter(|line| !line.trim().is_empty())
+            .filter(|line| line.trim().parse::<u32>().is_ok())
             .count();
         if !listing.status.success() || gpus == 0 {
             return Ok(Ended::NoGpu);
@@ -352,15 +358,15 @@ mod tests {
     #[test]
     fn a_round_sums_its_gpus_once_every_one_reports_power() {
         let mut round = PowerRound::new(2);
-        assert_eq!(round.push(Some(100.0)), Pushed::Pending);
-        assert_eq!(round.push(Some(50.0)), Pushed::Complete(Some(150.0)));
+        assert_eq!(round.push(0, Some(100.0)), Pushed::Pending);
+        assert_eq!(round.push(1, Some(50.0)), Pushed::Complete(Some(150.0)));
     }
 
     #[test]
     fn a_round_where_a_gpu_misses_its_reading_has_no_reading() {
         let mut round = PowerRound::new(2);
-        assert_eq!(round.push(None), Pushed::Pending);
-        assert_eq!(round.push(Some(40.0)), Pushed::Complete(None));
+        assert_eq!(round.push(0, None), Pushed::Pending);
+        assert_eq!(round.push(1, Some(40.0)), Pushed::Complete(None));
     }
 
     async fn recorded(output: &str, gpus: usize) -> Vec<f64> {
@@ -386,5 +392,13 @@ mod tests {
     async fn a_later_round_with_a_missing_reading_is_skipped() {
         let output = "0, 120.0\n1, 5.0\n0, 115.0\n1, [N/A]\n0, 110.0\n1, 20.0\n";
         assert_eq!(recorded(output, 2).await, [125.0, 130.0]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_gpu_is_not_made_up_for_by_reading_another_one_twice() {
+        let lost = "[GPU is lost], [GPU is lost]\n";
+        let output =
+            format!("0, 100.0\n1, 20.0\n0, 100.0\n{lost}0, 100.0\n{lost}0, 90.0\n1, 20.0\n");
+        assert_eq!(recorded(&output, 2).await, [120.0, 110.0]);
     }
 }
