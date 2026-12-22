@@ -1,6 +1,6 @@
 [package]
 name = "powermetrics-plugin"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "mesh-llm plugin: energy per output token from GPU power and local inference"
 license = "Apache-2.0"
