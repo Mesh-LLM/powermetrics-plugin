@@ -524,7 +524,7 @@ function mountNodePage({ element, host }) {
     note.textContent = [
       `Totals since ${since}, kept across restarts.`,
       "Energy is the GPU sensor only, so the whole machine draws more.",
-      "Electricity counts every hour the node was on, serving and idle.",
+      "Electricity counts every hour the node had a model loaded, serving and idle.",
       earningsKnown ? "Earnings come from pay-lightning." : "Earnings show here once pay-lightning can report them.",
       tariff.local ? "Prices set on this page stay in this browser." : "",
     ].filter(Boolean).join(" ");

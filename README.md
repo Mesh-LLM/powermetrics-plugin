@@ -31,8 +31,9 @@ The figures above are an example. The envelope is the host's; `data` is this
 plugin's:
 
 - `idle_watts`: the node's GPU draw while nothing uses it: the lowest hourly
-  mean within a day, kept across restarts. Until a first quiet minute is
-  measured, the mean while no request ran, from 5 s on;
+  mean within a day, or within a week when that day never saw the GPU at rest,
+  kept across restarts. Until a first quiet minute is measured, the mean while
+  no request ran, from 5 s on;
 - `wh_per_1k_output_tokens`: the energy each 1,000 output tokens add on top of
   that idle draw, and `wh_per_1k_output_tokens_total` including it. Embeddings,
   reranking and speech synthesis are left out of both: they use energy but
@@ -71,7 +72,7 @@ What runs comes from the host's local inference observation feed: executions
 of this node's own models, including requests from peers, never work it only
 forwards. Each interval between two readings is busy when an execution ran in
 any part of it, and idle otherwise; concurrent executions share a busy
-interval's energy. Readings start counting once a local model is served, so the
+interval's energy. Readings only count while a local model is served, so the
 idle draw is the node's with a model loaded.
 
 The sensor reads the whole GPU, so a game played on the same machine is in it.
@@ -81,8 +82,9 @@ drew more than 10 W above it (or half of it, on a machine that idles above
 node serves, the other program is taken to go on drawing what it drew in the
 rest of the hour. This works from power alone, on every supported GPU, so it is
 an estimate: a program that only runs while the node serves counts as the
-node's. The 30 s after a request, when the GPU still holds its clocks up, are
-never put on another program.
+node's, and one that starts later in an hour the node served in is taken to have
+run then too. The 30 s after a request, when the GPU still holds its clocks up,
+are never put on another program.
 
 An execution's tokens only count with its share of the busy energy, and only
 when its whole run was measured: a sampling gap longer than 10 s, a reading

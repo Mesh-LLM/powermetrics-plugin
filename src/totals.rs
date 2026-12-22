@@ -10,9 +10,10 @@
 //! The sensor reads the whole GPU, so a game played on the machine is in it.
 //! While the node has nothing to do it only costs the resting draw, so what a
 //! quiet hour drew above that went to other programs, and is counted apart.
-//! The resting draw is the lowest hourly mean within a day. Being worked out
-//! from the kept hours, it also sorts out a game that was already running when
-//! the totals began, once a quiet hour follows.
+//! The resting draw is the lowest hourly mean within a day, or within a week
+//! when that day never saw the GPU at rest. Being worked out from the kept
+//! hours, it also sorts out a game that was already running when the totals
+//! began, once a quiet hour follows.
 //!
 //! The file is `powermetrics/totals.json` under `MESH_LLM_HOME`, or under
 //! `~/.mesh-llm` like the payments plugin's ledger. A file that cannot be read
@@ -29,6 +30,10 @@ const KEPT_HOURS: u64 = 30 * 24;
 const MIN_IDLE_SECONDS: f64 = 60.0;
 /// The resting draw of an hour is looked for this many hours around it.
 const RESTING_WITHIN_HOURS: u64 = 24;
+/// A day may hold nothing but a game, which would then pass for rest: this many
+/// hours around it say so. No more, since a GPU added to the machine raises the
+/// resting draw for good.
+const RESTING_KNOWN_WITHIN_HOURS: u64 = 7 * 24;
 /// An idle GPU's draw drifts by itself (an RTX 4070 Ti went from 6.5 to 9.2 W
 /// over one night). Only an hour further above the resting draw than this, or
 /// than half of it on a big machine, was used by another program.
@@ -167,6 +172,10 @@ struct Hour {
     hour: u64,
     #[serde(flatten)]
     amounts: Amounts,
+    /// Where its energy went, kept once no later hour can change it: by the
+    /// time it is folded, the quiet hours before it are gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    split: Option<Split>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -194,7 +203,8 @@ impl Stored {
     }
 
     /// What the GPU draws at rest around `hour`: the lowest quiet draw within
-    /// a day of it, or of all kept hours when none that close had any.
+    /// a day of it, unless the week around shows that day was never at rest, or
+    /// of all kept hours when none that close had any.
     fn resting_watts(&self, hour: u64) -> Option<f64> {
         let lowest = |within: u64| {
             self.hours
@@ -203,11 +213,26 @@ impl Stored {
                 .filter_map(|kept| kept.amounts.quiet_watts())
                 .min_by(f64::total_cmp)
         };
-        lowest(RESTING_WITHIN_HOURS).or_else(|| lowest(u64::MAX))
+        let week = lowest(RESTING_KNOWN_WITHIN_HOURS).or_else(|| lowest(u64::MAX))?;
+        lowest(RESTING_WITHIN_HOURS)
+            .filter(|day| others_watts(*day, week) == 0.0)
+            .or(Some(week))
     }
 
     fn split(&self, hour: &Hour) -> Option<Split> {
-        Some(hour.amounts.split(self.resting_watts(hour.hour)?))
+        hour.split
+            .or_else(|| Some(hour.amounts.split(self.resting_watts(hour.hour)?)))
+    }
+
+    /// Keeps the split of the hours whose whole surroundings are measured.
+    fn keep_splits(&mut self, now_hour: u64) {
+        let last = now_hour.saturating_sub(RESTING_KNOWN_WITHIN_HOURS);
+        let splits: Vec<Option<Split>> = self.hours.iter().map(|kept| self.split(kept)).collect();
+        for (kept, split) in self.hours.iter_mut().zip(splits) {
+            if kept.hour < last {
+                kept.split = split;
+            }
+        }
     }
 }
 
@@ -291,10 +316,14 @@ impl Totals {
         let hour = now_unix / HOUR;
         match self.stored.hours.last_mut() {
             Some(last) if last.hour == hour => last.amounts.add(&gained),
-            _ => self.stored.hours.push(Hour {
-                hour,
-                amounts: gained,
-            }),
+            _ => {
+                self.stored.hours.push(Hour {
+                    hour,
+                    amounts: gained,
+                    split: None,
+                });
+                self.stored.keep_splits(hour);
+            }
         }
         let oldest_kept = hour.saturating_sub(KEPT_HOURS - 1);
         let older: Vec<Hour> = self
@@ -560,6 +589,89 @@ mod tests {
         let day = totals.payload(now, None).last_24h;
         close(day.energy_wh, 20.0);
         close(day.other_programs_wh, 200.0);
+    }
+
+    /// One gain, counted whole, `hours` after `T0`.
+    fn add(totals: &mut Totals, gain: Counters, hours: u64) {
+        totals.last = Counters::default();
+        totals.record(gain, T0 + hours * HOUR);
+    }
+
+    #[test]
+    fn a_day_of_nothing_but_a_game_does_not_pass_for_rest() {
+        let mut totals = Totals::load(None, T0);
+        add(&mut totals, counters(0, 0.0, 0.0, 36_000.0, 3600.0), 0);
+        // Off for three days, then straight into a 210 W game.
+        add(&mut totals, counters(0, 0.0, 0.0, 756_000.0, 3600.0), 72);
+        let now = T0 + 72 * HOUR;
+        assert_eq!(totals.resting_watts(now), Some(10.0));
+        let day = totals.payload(now, None).last_24h;
+        close(day.energy_wh, 10.0);
+        close(day.other_programs_wh, 200.0);
+    }
+
+    #[test]
+    fn a_gpu_that_rests_higher_for_good_is_believed_after_a_week() {
+        let mut totals = Totals::load(None, T0);
+        add(&mut totals, counters(0, 0.0, 0.0, 36_000.0, 3600.0), 0);
+        // A second GPU: the machine now rests at 60 W.
+        for hour in 1..=169 {
+            add(&mut totals, counters(0, 0.0, 0.0, 216_000.0, 3600.0), hour);
+        }
+        assert_eq!(totals.resting_watts(T0 + 168 * HOUR), Some(10.0));
+        assert_eq!(totals.resting_watts(T0 + 169 * HOUR), Some(60.0));
+    }
+
+    #[test]
+    fn hours_folded_one_by_one_keep_their_split() {
+        let rest = counters(0, 0.0, 0.0, 36_000.0, 3600.0);
+        let game = counters(0, 0.0, 0.0, 756_000.0, 3600.0);
+        let mut totals = Totals::load(None, T0);
+        // A quiet hour, three of a game, then nothing until ten days later.
+        add(&mut totals, rest, 0);
+        for hour in 1..=3 {
+            add(&mut totals, game, hour);
+        }
+        for hour in 0..5 {
+            add(&mut totals, rest, 240 + hour);
+        }
+        let all = totals.payload(T0 + 244 * HOUR, None).all_time;
+        close(all.energy_wh, 90.0);
+        close(all.other_programs_wh, 600.0);
+        // Thirty days on, the quiet hour is folded first, then the game's.
+        for hour in 0..5 {
+            add(&mut totals, rest, KEPT_HOURS + hour);
+        }
+        assert_eq!(totals.stored.hours[0].hour, T0 / HOUR + 240);
+        let all = totals.payload(T0 + (KEPT_HOURS + 4) * HOUR, None).all_time;
+        close(all.energy_wh, 140.0);
+        close(all.other_programs_wh, 600.0);
+        let text = serde_json::to_string(&totals.stored).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Stored>(&text).unwrap(),
+            totals.stored
+        );
+    }
+
+    #[test]
+    fn a_file_from_0_3_1_keeps_its_figures() {
+        let path = scratch("v031");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let hour = T0 / HOUR;
+        let zero = r#""output_tokens":0,"busy_joules":0.0,"busy_seconds":0.0"#;
+        let settling = r#""settling_joules":0.0,"settling_seconds":0.0"#;
+        let text = format!(
+            r#"{{"version":1,"since_unix":{T0},"older":{{{zero},"idle_joules":763200.0,"idle_seconds":3600.0,{settling}}},"older_split":{{"others_idle_joules":727200.0,"others_busy_joules":0.0,"above_idle_joules":0.0}},"hours":[{{"hour":{hour},{zero},"idle_joules":36000.0,"idle_seconds":3600.0,{settling}}},{{"hour":{},{zero},"idle_joules":3906000.0,"idle_seconds":3600.0,{settling}}}]}}"#,
+            hour + 1
+        );
+        std::fs::write(&path, text).unwrap();
+        let now = T0 + HOUR;
+        let payload = Totals::load(Some(path.clone()), now).payload(now, None);
+        close(payload.last_24h.other_programs_wh, 1075.0);
+        close(payload.all_time.other_programs_wh, 1277.0);
+        close(payload.all_time.energy_wh, 30.0);
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]
