@@ -1,4 +1,4 @@
 name = "powermetrics-plugin"
-version = "0.3.0"
+version = "0.3.1"
 description = "Measure the energy this node spends per output token."
 command = "powermetrics-plugin"
