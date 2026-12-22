@@ -7,16 +7,23 @@
 //!
 //! The host's clock is its start time plus a monotonic clock, so the two drift
 //! apart when the machine sleeps or the system time is set. Each batch says
-//! what time it is for the host, and readings are moved onto that clock.
+//! what time it is for the host, and readings are moved onto that clock. A
+//! second or two matters: requests are that short, and with this clock ahead
+//! they would be charged what the GPU drew before they started.
 
 use crate::meter::EnergyMeter;
 use mesh_llm_plugin::proto;
 use proto::inference_observation_event::Kind;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 /// A batch normally arrives well within this of its watermark. Further apart,
 /// the clocks no longer agree.
 const CLOCK_STEP_NS: i64 = 5_000_000_000;
+/// Clocks this close agree: batches never all take the same time to arrive.
+const CLOCK_JITTER_NS: i64 = 250_000_000;
+/// How long a smaller step is watched before it is believed: for less, the
+/// batches that show it may only have been late.
+const CLOCK_WATCH_NS: u64 = 10_000_000_000;
 
 /// Whether an operation's output tokens are what its energy went into.
 fn generates_text(operation: i32) -> bool {
@@ -36,19 +43,32 @@ pub struct Settler {
     watermark: u64,
     /// The time zero of the meter's seconds, from the first timestamp seen.
     epoch: Option<u64>,
-    /// Local models are being served: readings before that are not the node's
+    /// The local models being served: without one, readings are not the node's
     /// serving draw.
-    serving: bool,
+    models: HashSet<String>,
     /// What to add to this process's clock to get the host's.
     host_offset_ns: i64,
+    /// Since when, on the host's clock, offsets are watched, and the highest.
+    watched_offset: Option<(u64, i64)>,
 }
 
 impl Settler {
     /// The host's clock read `host` when this process's read `here`.
     pub fn align_clock(&mut self, host: u64, here: u64) {
         let offset = i64::try_from(i128::from(host) - i128::from(here)).unwrap_or_default();
-        if offset.abs_diff(self.host_offset_ns) > CLOCK_STEP_NS.unsigned_abs() {
-            self.host_offset_ns = offset;
+        let (since, highest) = self.watched_offset.get_or_insert((host, offset));
+        *highest = offset.max(*highest);
+        let agreed = if offset.abs_diff(self.host_offset_ns) > CLOCK_STEP_NS.unsigned_abs() {
+            offset
+        } else if host.saturating_sub(*since) >= CLOCK_WATCH_NS {
+            // A late batch only lowers the offset: the highest is the truest.
+            *highest
+        } else {
+            return;
+        };
+        self.watched_offset = None;
+        if agreed.abs_diff(self.host_offset_ns) > CLOCK_JITTER_NS.unsigned_abs() {
+            self.host_offset_ns = agreed;
             // Taken around the step, so on neither clock for certain.
             self.readings.clear();
         }
@@ -56,7 +76,7 @@ impl Settler {
 
     /// Where the feed starts, or starts again after a loss.
     pub fn start_from(&mut self, snapshot: &proto::InferenceObservationSnapshot) {
-        self.serving |= !snapshot.ready_models.is_empty();
+        self.models = snapshot.ready_models.iter().cloned().collect();
         self.meter.resync(
             snapshot
                 .active
@@ -112,7 +132,7 @@ impl Settler {
                 self.apply(event);
             } else if reading.is_some_and(|at| at <= self.watermark) {
                 let (at, watts) = self.readings.pop_front().expect("checked");
-                if self.serving {
+                if !self.models.is_empty() {
                     let seconds = self.seconds(at);
                     self.meter.record_power(seconds, watts);
                 }
@@ -139,8 +159,15 @@ impl Settler {
                     .tokens_completed(execution, u64::from(usage.completion_tokens));
             }
             Some(Kind::Ended(_)) => self.meter.request_closed(&execution, seconds),
-            Some(Kind::ModelReady(_)) => self.serving = true,
-            Some(Kind::FirstOutput(_) | Kind::ModelUnloaded(_)) | None => {}
+            Some(Kind::ModelReady(model)) => {
+                self.models.insert(model);
+            }
+            // An empty GPU can rest far lower than one holding a model, which
+            // would then pass for another program's work.
+            Some(Kind::ModelUnloaded(model)) => {
+                self.models.remove(&model);
+            }
+            Some(Kind::FirstOutput(_)) | None => {}
         }
     }
 }
@@ -268,6 +295,94 @@ mod tests {
         let mut settler = serving();
         settler.align_clock(T0, T0 + 2 * S);
         assert_eq!(settler.host_offset_ns, 0);
+    }
+
+    /// One batch a second, `late` behind the host's clock, this one `ahead` of it.
+    fn batches(settler: &mut Settler, seconds: std::ops::Range<u64>, ahead: i64, late: u64) {
+        for second in seconds {
+            let host = T0 + second * S;
+            settler.align_clock(host, (host + late).saturating_add_signed(ahead));
+        }
+    }
+
+    #[test]
+    fn a_small_clock_step_moves_the_readings_once_it_lasts() {
+        // Two corrections Windows time sync made to one node.
+        for (step, offset) in [
+            (1_759_000_000, -1_779_000_000),
+            (-3_081_000_000, 3_061_000_000),
+        ] {
+            let mut settler = serving();
+            batches(&mut settler, 0..60, 0, 20_000_000);
+            assert_eq!(settler.host_offset_ns, 0);
+            batches(&mut settler, 60..85, step, 20_000_000);
+            assert_eq!(settler.host_offset_ns, offset);
+        }
+    }
+
+    #[test]
+    fn batches_held_up_for_a_few_seconds_do_not_move_the_readings() {
+        let mut settler = serving();
+        for minute in 0..5 {
+            let from = minute * 60;
+            batches(&mut settler, from..from + 52, 0, 20_000_000);
+            batches(&mut settler, from + 52..from + 60, 0, 4 * S);
+        }
+        assert_eq!(settler.host_offset_ns, 0);
+    }
+
+    #[test]
+    fn requests_after_a_small_clock_step_keep_their_energy() {
+        // A minute at rest, then 8 s at 150 W every minute. This clock is set
+        // 3 s ahead between the second and the third request.
+        let mut settler = serving();
+        let working = |second: u64| second >= 60 && second % 60 < 8;
+        for second in 0..600 {
+            let host = T0 + second * S;
+            let ahead = if second >= 135 { 3 * S } else { 0 };
+            settler.align_clock(host, host + ahead);
+            let mut events = Vec::new();
+            if working(second) && second % 60 == 0 {
+                events.push(event(second, host, second, started()));
+            }
+            if second > 60 && second % 60 == 8 {
+                events.push(event(second, host, second - 8, usage(1_000)));
+                events.push(event(second, host, second - 8, ended()));
+            }
+            settler.batch(batch(events, host));
+            // Halfway through the second, at what the GPU draws then.
+            let watts = if working(second) { 150.0 } else { 10.0 };
+            settler.reading(host + S / 2 + ahead, watts);
+        }
+        let status = settler.meter.status("t");
+        assert_eq!(status.output_tokens, 9_000, "every request is rated");
+        // Seven seconds at 150 W and the two around them at 80 W on average.
+        let rate = status.wh_per_1k_output_tokens_total.unwrap();
+        assert!((rate - 1_210.0 / 3_600.0).abs() < 1e-3, "{rate}");
+    }
+
+    #[test]
+    fn an_empty_gpu_is_not_the_nodes_idle_draw() {
+        let mut settler = serving();
+        for second in 0..=10 {
+            settler.reading(T0 + second * S, 30.0);
+        }
+        let unloaded = Kind::ModelUnloaded("qwen".into());
+        let unloaded = event(1, T0 + 10 * S + S / 2, 0, unloaded);
+        settler.batch(batch(vec![unloaded], T0 + 11 * S));
+        for second in 11..=100 {
+            settler.reading(T0 + second * S, 9.0);
+        }
+        let ready = Kind::ModelReady("qwen".into());
+        let ready = event(2, T0 + 100 * S + S / 2, 0, ready);
+        settler.batch(batch(vec![ready], T0 + 101 * S));
+        for second in 101..=111 {
+            settler.reading(T0 + second * S, 30.0);
+        }
+        settler.batch(batch(Vec::new(), T0 + 111 * S));
+        let status = settler.meter.status("t");
+        assert_eq!(status.idle_seconds, 20.0);
+        assert_eq!(status.idle_watts, Some(30.0));
     }
 
     fn ended() -> Kind {

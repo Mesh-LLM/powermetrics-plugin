@@ -303,7 +303,7 @@ function mountEnergyPage({ element, host }) {
     }
     totalsTable.replaceChildren(...cells);
     totalsNote.textContent = `Serving is the GPU energy while requests ran, idle draw included; above idle is what serving added to a machine that runs anyway.${
-      priced ? " Electricity is every hour the node was on, serving and idle, without what games and other programs drew." : ""
+      priced ? " Electricity is every hour the node had a model loaded, serving and idle, without what games and other programs drew." : ""
     } GPU sensor only, so the whole machine draws more.`;
   }
 

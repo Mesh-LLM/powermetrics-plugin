@@ -51,11 +51,12 @@ the node only forwards never counts. The meter:
    the feed, or another program using the GPU when it started leaves its
    tokens out. Tokens and energy therefore always describe the same work.
 
-Readings start counting only once a local model is served (`ModelReady`, or
-ready models in a snapshot), so the idle draw is the node's draw **with a
-model loaded**. `idle_watts` is the lowest hourly mean within a day, kept
-across restarts; until a first quiet minute is measured, it is the mean while
-no request ran, from 5 s on. The two rates divide the fully measured requests' share of busy
+Readings only count while a local model is served (from `ModelReady`, or ready
+models in a snapshot, to `ModelUnloaded`), so the idle draw is the node's draw
+**with a model loaded**. `idle_watts` is the lowest hourly mean within a day, or
+within a week when that day never saw the GPU at rest, kept across restarts;
+until a first quiet minute is measured, it is the mean while no request ran,
+from 5 s on. The two rates divide the fully measured requests' share of busy
 energy by their output tokens — `wh_per_1k_output_tokens` subtracts the idle
 draw those requests absorbed, `wh_per_1k_output_tokens_total` does not.
 
@@ -70,14 +71,16 @@ above 20 W. While the node serves, the other program is taken to go on drawing
 what it drew in the rest of the hour.
 
 This works from power alone, on every supported GPU, so it is an estimate. A
-program that only runs while the node serves counts as the node's, and the 30 s
-after a request, when the GPU still holds its clocks up, are never put on
+program that only runs while the node serves counts as the node's, and one that
+starts later in an hour the node served in is taken to have run then too. The
+30 s after a request, when the GPU still holds its clocks up, are never put on
 another program.
 
 ## The settler and the publish loop
 
 Readings come from the plugin's clock and events from the host's, both Unix
-nanoseconds on the same machine. The settler applies both in time order and
+nanoseconds on the same machine. When the two drift apart (sleep, a time sync),
+readings are moved onto the host's clock. The settler applies both in time order and
 settles an interval only once the feed's watermark has passed it, so an
 event that arrives late still lands in the interval it belongs to, and
 nothing already counted changes.
