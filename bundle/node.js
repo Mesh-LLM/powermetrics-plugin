@@ -90,8 +90,12 @@ export function effectiveTariff(data, saved) {
   };
 }
 
-// One window as the page shows it. Electricity covers every measured hour,
-// serving and idle, as the plugin's own `cost` does. The net needs both the
+// Below this, what other programs drew is not worth a line on the page.
+const OTHERS_SHOWN_WH = 1;
+
+// One window as the page shows it. Electricity covers every measured hour of
+// the node, serving and idle, as the plugin's own `cost` does; what games and
+// other programs drew on the same GPU is `otherWh`, never priced. The net needs both the
 // earnings and a bitcoin price to put them in the electricity's currency.
 export function ledger(totals, earnings, tariff, key) {
   const window = totals?.[key];
@@ -110,6 +114,7 @@ export function ledger(totals, earnings, tariff, key) {
     // Of all the energy, what serving added on top of the idle draw; null
     // until the plugin has measured enough idle time to know that draw.
     aboveIdleWh: aboveIdle !== null ? Math.min(Math.max(0, aboveIdle), energyWh) : null,
+    otherWh: Math.max(0, finite(window.other_programs_wh) ?? 0),
     cost,
     earnedMsat: earned ? earned.msat : null,
     requests: earned ? earned.requests : null,
@@ -307,6 +312,7 @@ function mountNodePage({ element, host }) {
   const idleBar = bar(energyTrack, 0, tokens.foreground, 0.28);
   const servingBar = bar(energyTrack, 0, tokens.accent);
   const energyLabel = caption();
+  const otherLabel = caption();
   const balanceTrack = track(34);
   const earnedBar = bar(balanceTrack, 0, tokens.good);
   const spentBar = bar(balanceTrack, 20, tokens.bad, 0.85);
@@ -314,7 +320,7 @@ function mountNodePage({ element, host }) {
 
   const chartPanel = el("section", { display: "grid", gap: "8px" });
   chartPanel.setAttribute("role", "img");
-  chartPanel.append(energyLabel, energyTrack, balanceLabel, balanceTrack);
+  chartPanel.append(energyLabel, energyTrack, otherLabel, balanceLabel, balanceTrack);
 
   // Prices, kept in this browser.
   const settings = el("form", { alignItems: "end", display: "flex", flexWrap: "wrap", gap: "16px", margin: "0" });
@@ -474,6 +480,11 @@ function mountNodePage({ element, host }) {
     energyLabel.textContent = row.aboveIdleWh != null
       ? `${energy(row.aboveIdleWh)} went to serving above the idle draw (accent), ${energy(row.energyWh - row.aboveIdleWh)} to idle and baseline`
       : `${energy(row.energyWh)} in all; the split shows once the idle draw is known`;
+    const others = row.otherWh >= OTHERS_SHOWN_WH;
+    otherLabel.style.display = others ? "" : "none";
+    otherLabel.textContent = others
+      ? `Not counted here: ${energy(row.otherWh)} that games and other programs drew on the same GPU`
+      : "";
 
     const balance = earningsKnown && row.earned != null && row.cost != null;
     for (const node of [balanceLabel, balanceTrack]) node.style.display = balance ? "" : "none";
@@ -487,14 +498,14 @@ function mountNodePage({ element, host }) {
       "aria-label",
       balance
         ? `Earned ${money(row.earned, currency)} against ${money(row.cost, currency)} of electricity`
-        : energyLabel.textContent,
+        : [energyLabel.textContent, otherLabel.textContent].filter(Boolean).join(". "),
     );
 
     const since = new Date(totals.since_unix * 1000).toLocaleDateString();
     note.textContent = [
       `Totals since ${since}, kept across restarts.`,
       "Energy is the GPU sensor only, so the whole machine draws more.",
-      "Electricity counts every measured hour, serving and idle.",
+      "Electricity counts every hour the node was on, serving and idle.",
       earningsKnown ? "Earnings come from pay-lightning." : "Earnings show here once pay-lightning can report them.",
       tariff.local ? "Prices set on this page stay in this browser." : "",
     ].filter(Boolean).join(" ");

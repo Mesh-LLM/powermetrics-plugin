@@ -42,6 +42,17 @@ test("electricity is the window's whole energy at the price per kWh", () => {
   assert.equal(row.net, null);
 });
 
+test("what other programs drew is shown apart and never priced", () => {
+  const tariff = effectiveTariff({ electricity_price_per_kwh: 0.2 }, {});
+  const gaming = { ...totals, last_24h: { ...window(1000, 500, 100), other_programs_wh: 1000 } };
+  const row = ledger(gaming, null, tariff, "last_24h");
+  assert.equal(row.otherWh, 1000);
+  assert.equal(row.energyWh, 500);
+  assert.ok(Math.abs(row.cost - 0.1) < 1e-12);
+  // Plugins up to 0.3.0 don't send it.
+  assert.equal(ledger(totals, null, tariff, "last_24h").otherWh, 0);
+});
+
 test("each window reads its own totals", () => {
   const tariff = effectiveTariff({ electricity_price_per_kwh: 0.1 }, {});
   const costs = WINDOWS.map(([key]) => ledger(totals, null, tariff, key).cost);

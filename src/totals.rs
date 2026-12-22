@@ -7,6 +7,13 @@
 //! than 30 days are folded into the all-time sum, so the file stays small,
 //! and windows ending now need no time zone.
 //!
+//! The sensor reads the whole GPU, so a game played on the machine is in it.
+//! While the node has nothing to do it only costs the resting draw, so what a
+//! quiet hour drew above that went to other programs, and is counted apart.
+//! The resting draw is the lowest hourly mean within a day. Being worked out
+//! from the kept hours, it also sorts out a game that was already running when
+//! the totals began, once a quiet hour follows.
+//!
 //! The file is `powermetrics/totals.json` under `MESH_LLM_HOME`, or under
 //! `~/.mesh-llm` like the payments plugin's ledger. A file that cannot be read
 //! is set aside as `totals.json.unreadable`, never overwritten.
@@ -18,8 +25,25 @@ const VERSION: u32 = 1;
 const HOUR: u64 = 3600;
 /// Hours kept one by one; older ones only count in the all-time sum.
 const KEPT_HOURS: u64 = 30 * 24;
-/// Idle draw is only trusted once this much idle time is in a window.
-const MIN_IDLE_SECONDS: f64 = 5.0;
+/// An hour's idle draw is only trusted once this much idle time is in it.
+const MIN_IDLE_SECONDS: f64 = 60.0;
+/// The resting draw of an hour is looked for this many hours around it.
+const RESTING_WITHIN_HOURS: u64 = 24;
+/// An idle GPU's draw drifts by itself (an RTX 4070 Ti went from 6.5 to 9.2 W
+/// over one night). Only an hour further above the resting draw than this, or
+/// than half of it on a big machine, was used by another program.
+const IDLE_DRIFT_WATTS: f64 = 10.0;
+
+/// The watts other programs draw when the GPU draws `quiet` with nothing for
+/// the node to do, and `resting` when nothing uses it at all.
+pub fn others_watts(quiet: f64, resting: f64) -> f64 {
+    let above = quiet - resting;
+    if above > IDLE_DRIFT_WATTS.max(resting / 2.0) {
+        above
+    } else {
+        0.0
+    }
+}
 
 /// What the meter has measured since the plugin started; only grows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -29,6 +53,9 @@ pub struct Counters {
     pub busy_seconds: f64,
     pub idle_joules: f64,
     pub idle_seconds: f64,
+    /// The part of the idle figures right after work, clocks still up.
+    pub settling_joules: f64,
+    pub settling_seconds: f64,
 }
 
 /// The work of one stretch of time.
@@ -39,6 +66,31 @@ struct Amounts {
     busy_seconds: f64,
     idle_joules: f64,
     idle_seconds: f64,
+    /// Part of the idle figures. Files from 0.3.0 don't have it.
+    #[serde(default)]
+    settling_joules: f64,
+    #[serde(default)]
+    settling_seconds: f64,
+}
+
+/// Where one stretch's energy went, apart from the node's own idle draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Split {
+    /// Drawn by other programs while the node had nothing to do.
+    others_idle_joules: f64,
+    /// Drawn by other programs while the node served: what they drew in the
+    /// rest of the hour, taken to go on.
+    others_busy_joules: f64,
+    /// What serving added on top of everything the GPU drew anyway.
+    above_idle_joules: f64,
+}
+
+impl Split {
+    fn add(&mut self, other: &Split) {
+        self.others_idle_joules += other.others_idle_joules;
+        self.others_busy_joules += other.others_busy_joules;
+        self.above_idle_joules += other.above_idle_joules;
+    }
 }
 
 impl Amounts {
@@ -48,6 +100,34 @@ impl Amounts {
         self.busy_seconds += other.busy_seconds;
         self.idle_joules += other.idle_joules;
         self.idle_seconds += other.idle_seconds;
+        self.settling_joules += other.settling_joules;
+        self.settling_seconds += other.settling_seconds;
+    }
+
+    /// Mean draw while the node had nothing to do and the GPU had settled.
+    fn quiet_watts(&self) -> Option<f64> {
+        let seconds = self.idle_seconds - self.settling_seconds;
+        (seconds >= MIN_IDLE_SECONDS)
+            .then(|| (self.idle_joules - self.settling_joules).max(0.0) / seconds)
+    }
+
+    /// Splits this stretch's energy, given what the GPU draws at rest. Without
+    /// enough idle time of its own, it is taken to have been at rest.
+    fn split(&self, resting: f64) -> Split {
+        let quiet = self.quiet_watts().unwrap_or(resting);
+        let others = others_watts(quiet, resting);
+        // Never more than was measured above the resting draw.
+        let drawn_by_others = |joules: f64, seconds: f64| {
+            (others * seconds).min((joules - resting * seconds).max(0.0))
+        };
+        Split {
+            others_idle_joules: drawn_by_others(
+                self.idle_joules - self.settling_joules,
+                self.idle_seconds - self.settling_seconds,
+            ) + drawn_by_others(self.settling_joules, self.settling_seconds),
+            others_busy_joules: drawn_by_others(self.busy_joules, self.busy_seconds),
+            above_idle_joules: (self.busy_joules - quiet * self.busy_seconds).max(0.0),
+        }
     }
 
     /// What `now` gained over `before`. A counter that went back means the
@@ -57,7 +137,9 @@ impl Amounts {
             || now.busy_joules < before.busy_joules
             || now.busy_seconds < before.busy_seconds
             || now.idle_joules < before.idle_joules
-            || now.idle_seconds < before.idle_seconds;
+            || now.idle_seconds < before.idle_seconds
+            || now.settling_joules < before.settling_joules
+            || now.settling_seconds < before.settling_seconds;
         let before = if restarted {
             Counters::default()
         } else {
@@ -69,6 +151,8 @@ impl Amounts {
             busy_seconds: now.busy_seconds - before.busy_seconds,
             idle_joules: now.idle_joules - before.idle_joules,
             idle_seconds: now.idle_seconds - before.idle_seconds,
+            settling_joules: now.settling_joules - before.settling_joules,
+            settling_seconds: now.settling_seconds - before.settling_seconds,
         }
     }
 
@@ -92,6 +176,9 @@ struct Stored {
     since_unix: u64,
     /// Everything older than the hours kept below.
     older: Amounts,
+    /// Where the energy in `older` went, worked out as each hour was folded.
+    #[serde(default)]
+    older_split: Split,
     hours: Vec<Hour>,
 }
 
@@ -101,8 +188,26 @@ impl Stored {
             version: VERSION,
             since_unix: now_unix,
             older: Amounts::default(),
+            older_split: Split::default(),
             hours: Vec::new(),
         }
+    }
+
+    /// What the GPU draws at rest around `hour`: the lowest quiet draw within
+    /// a day of it, or of all kept hours when none that close had any.
+    fn resting_watts(&self, hour: u64) -> Option<f64> {
+        let lowest = |within: u64| {
+            self.hours
+                .iter()
+                .filter(|kept| kept.hour.abs_diff(hour) <= within)
+                .filter_map(|kept| kept.amounts.quiet_watts())
+                .min_by(f64::total_cmp)
+        };
+        lowest(RESTING_WITHIN_HOURS).or_else(|| lowest(u64::MAX))
+    }
+
+    fn split(&self, hour: &Hour) -> Option<Split> {
+        Some(hour.amounts.split(self.resting_watts(hour.hour)?))
     }
 }
 
@@ -117,12 +222,15 @@ pub struct Totals {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct WindowPayload {
     pub output_tokens: u64,
-    /// GPU energy while the node served, idle draw included.
+    /// The node's GPU energy while it served, idle draw included.
     pub serving_wh: f64,
-    /// GPU energy over the whole window, serving and idle.
+    /// The node's GPU energy over the whole window, serving and idle.
     pub energy_wh: f64,
-    /// Serving energy on top of the idle draw, once enough idle time is in
-    /// the window to know that draw.
+    /// GPU energy other programs drew meanwhile (a game, the desktop), which
+    /// is in none of the other figures.
+    pub other_programs_wh: f64,
+    /// Serving energy on top of the idle draw, once enough idle time has been
+    /// measured to know that draw.
     pub serving_above_idle_wh: Option<f64>,
     /// With a tariff: what `energy_wh` cost.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +306,9 @@ impl Totals {
             .collect();
         for hour in &older {
             self.stored.older.add(&hour.amounts);
+            if let Some(split) = self.stored.split(hour) {
+                self.stored.older_split.add(&split);
+            }
         }
         self.stored.hours.retain(|kept| kept.hour >= oldest_kept);
         self.unsaved = true;
@@ -218,42 +329,62 @@ impl Totals {
         saved
     }
 
+    /// What the GPU draws now when nothing uses it, once a quiet minute has
+    /// been measured.
+    pub fn resting_watts(&self, now_unix: u64) -> Option<f64> {
+        self.stored.resting_watts(now_unix / HOUR)
+    }
+
     pub fn payload(&self, now_unix: u64, tariff: Option<&crate::price::Tariff>) -> TotalsPayload {
         let hour = now_unix / HOUR;
-        let within = |hours: u64| {
-            let mut sum = Amounts::default();
-            for kept in &self.stored.hours {
-                if kept.hour + hours > hour {
-                    sum.add(&kept.amounts);
+        let splits: Vec<(&Hour, Option<Split>)> = self
+            .stored
+            .hours
+            .iter()
+            .map(|kept| (kept, self.stored.split(kept)))
+            .collect();
+        // Adds the hours from `first` on to what `sum` and `split` start with.
+        let since = |first: u64, mut sum: Amounts, mut split: Split| {
+            let mut known = false;
+            for (kept, kept_split) in splits.iter().filter(|(kept, _)| kept.hour >= first) {
+                sum.add(&kept.amounts);
+                if let Some(kept_split) = kept_split {
+                    split.add(kept_split);
+                    known = true;
                 }
             }
-            window(&sum, tariff)
+            window(&sum, &split, known, tariff)
         };
-        let mut all = self.stored.older;
-        for kept in &self.stored.hours {
-            all.add(&kept.amounts);
-        }
+        let within = |hours: u64| {
+            let first = (hour + 1).saturating_sub(hours);
+            since(first, Amounts::default(), Split::default())
+        };
         TotalsPayload {
             since_unix: self.stored.since_unix,
             last_24h: within(24),
             last_7d: within(7 * 24),
             last_30d: within(KEPT_HOURS),
-            all_time: window(&all, tariff),
+            all_time: since(0, self.stored.older, self.stored.older_split),
         }
     }
 }
 
-fn window(sum: &Amounts, tariff: Option<&crate::price::Tariff>) -> WindowPayload {
+/// `known` says whether the resting draw was, so that `split` means something.
+fn window(
+    sum: &Amounts,
+    split: &Split,
+    known: bool,
+    tariff: Option<&crate::price::Tariff>,
+) -> WindowPayload {
     let wh = |joules: f64| joules / 3600.0;
-    let idle_watts =
-        (sum.idle_seconds >= MIN_IDLE_SECONDS).then(|| sum.idle_joules / sum.idle_seconds);
-    let serving_above_idle_wh =
-        idle_watts.map(|idle| wh((sum.busy_joules - idle * sum.busy_seconds).max(0.0)));
-    let energy_wh = wh(sum.busy_joules + sum.idle_joules);
+    let serving_above_idle_wh = known.then(|| wh(split.above_idle_joules));
+    let others = split.others_idle_joules + split.others_busy_joules;
+    let energy_wh = wh(sum.busy_joules + sum.idle_joules - others);
     WindowPayload {
         output_tokens: sum.output_tokens,
-        serving_wh: wh(sum.busy_joules),
+        serving_wh: wh(sum.busy_joules - split.others_busy_joules),
         energy_wh,
+        other_programs_wh: wh(others),
         serving_above_idle_wh,
         cost: tariff.map(|tariff| tariff.cost_of_wh(energy_wh)),
         cost_above_idle: tariff
@@ -325,7 +456,25 @@ mod tests {
             busy_seconds: busy_s,
             idle_joules: idle_j,
             idle_seconds: idle_s,
+            ..Counters::default()
         }
+    }
+
+    /// Totals from one counter gain per hour, starting at `T0`.
+    fn hourly(gains: &[Counters]) -> (Totals, u64) {
+        let mut totals = Totals::load(None, T0);
+        let mut now = T0;
+        for (hour, gain) in gains.iter().enumerate() {
+            now = T0 + hour as u64 * HOUR;
+            // As after a restart: each gain is counted whole.
+            totals.last = Counters::default();
+            totals.record(*gain, now);
+        }
+        (totals, now)
+    }
+
+    fn close(value: f64, expected: f64) {
+        assert!((value - expected).abs() < 1e-6, "{value}, not {expected}");
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -381,6 +530,116 @@ mod tests {
         let day = totals.payload(T0, None).last_24h;
         assert_eq!(day.serving_above_idle_wh, None);
         assert!((day.serving_wh - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_game_is_not_the_nodes_energy() {
+        // An hour at rest at 10 W, one of a 210 W game, one at rest again.
+        let rest = counters(0, 0.0, 0.0, 36_000.0, 3600.0);
+        let game = counters(0, 0.0, 0.0, 756_000.0, 3600.0);
+        let (totals, now) = hourly(&[rest, game, rest]);
+        let tariff = crate::price::Tariff::from_args(
+            ["--electricity-price-per-kwh", "0.25"].map(String::from),
+        )
+        .unwrap();
+        let day = totals.payload(now, tariff.as_ref()).last_24h;
+        close(day.energy_wh, 30.0);
+        close(day.other_programs_wh, 200.0);
+        close(day.cost.unwrap(), 0.0075);
+        assert_eq!(totals.resting_watts(now), Some(10.0));
+    }
+
+    #[test]
+    fn a_game_already_on_at_the_start_is_sorted_out_by_a_later_quiet_hour() {
+        let game = counters(0, 0.0, 0.0, 756_000.0, 3600.0);
+        let (totals, now) = hourly(&[game]);
+        // Nothing says yet that this GPU rests lower than 210 W.
+        close(totals.payload(now, None).last_24h.energy_wh, 210.0);
+        let rest = counters(0, 0.0, 0.0, 36_000.0, 3600.0);
+        let (totals, now) = hourly(&[game, rest]);
+        let day = totals.payload(now, None).last_24h;
+        close(day.energy_wh, 20.0);
+        close(day.other_programs_wh, 200.0);
+    }
+
+    #[test]
+    fn serving_during_a_game_only_costs_what_it_added() {
+        let rest = counters(0, 0.0, 0.0, 36_000.0, 3600.0);
+        // 100 s of serving at 260 W in an hour of a 210 W game.
+        let both = counters(1000, 26_000.0, 100.0, 735_000.0, 3500.0);
+        let (totals, now) = hourly(&[rest, both]);
+        let day = totals.payload(now, None).last_24h;
+        // 50 W on top of the game, over the resting 10 W for 100 s.
+        close(day.serving_above_idle_wh.unwrap(), 5_000.0 / 3600.0);
+        close(day.serving_wh, 6_000.0 / 3600.0);
+        close(day.other_programs_wh, 200.0);
+        close(day.energy_wh, 10.0 + 10.0 + 5_000.0 / 3600.0);
+    }
+
+    #[test]
+    fn the_drift_of_an_idle_gpu_stays_the_nodes() {
+        // One night on an RTX 4070 Ti: 6.5 W, then 9.2 W, nobody using it.
+        let (totals, now) = hourly(&[
+            counters(0, 0.0, 0.0, 23_400.0, 3600.0),
+            counters(0, 0.0, 0.0, 33_120.0, 3600.0),
+        ]);
+        let day = totals.payload(now, None).last_24h;
+        close(day.other_programs_wh, 0.0);
+        close(day.energy_wh, 15.7);
+        // A server resting at 400 W drifts by more watts than a desktop GPU.
+        assert_eq!(others_watts(550.0, 400.0), 0.0);
+        assert_eq!(others_watts(700.0, 400.0), 300.0);
+    }
+
+    #[test]
+    fn the_clocks_staying_up_after_work_are_not_another_program() {
+        let rest = counters(0, 0.0, 0.0, 36_000.0, 3600.0);
+        // Requests all hour long: every idle second is right after one.
+        let busy = Counters {
+            settling_joules: 90_000.0,
+            settling_seconds: 1800.0,
+            ..counters(50_000, 270_000.0, 1800.0, 90_000.0, 1800.0)
+        };
+        let (totals, now) = hourly(&[rest, busy]);
+        let day = totals.payload(now, None).last_24h;
+        close(day.other_programs_wh, 0.0);
+        close(day.energy_wh, 110.0);
+        close(day.serving_above_idle_wh.unwrap(), 70.0);
+    }
+
+    #[test]
+    fn folded_hours_keep_their_split() {
+        let rest = counters(0, 0.0, 0.0, 36_000.0, 3600.0);
+        let game = counters(0, 0.0, 0.0, 756_000.0, 3600.0);
+        let (mut totals, _) = hourly(&[rest, game]);
+        let now = T0 + 40 * 24 * HOUR;
+        totals.last = Counters::default();
+        totals.record(rest, now);
+        assert_eq!(totals.stored.hours.len(), 1);
+        let payload = totals.payload(now, None);
+        close(payload.all_time.other_programs_wh, 200.0);
+        close(payload.all_time.energy_wh, 30.0);
+        close(payload.last_30d.other_programs_wh, 0.0);
+    }
+
+    #[test]
+    fn a_file_from_0_3_0_is_read_and_its_games_sorted_out() {
+        let path = scratch("v030");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let hour = T0 / HOUR;
+        let zero = r#""output_tokens":0,"busy_joules":0.0,"busy_seconds":0.0"#;
+        let text = format!(
+            r#"{{"version":1,"since_unix":{T0},"older":{{{zero},"idle_joules":0.0,"idle_seconds":0.0}},"hours":[{{"hour":{hour},{zero},"idle_joules":756000.0,"idle_seconds":3600.0}},{{"hour":{},{zero},"idle_joules":36000.0,"idle_seconds":3600.0}}]}}"#,
+            hour + 1
+        );
+        std::fs::write(&path, text).unwrap();
+        let now = T0 + HOUR;
+        let day = Totals::load(Some(path.clone()), now)
+            .payload(now, None)
+            .last_24h;
+        close(day.energy_wh, 20.0);
+        close(day.other_programs_wh, 200.0);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
     #[test]

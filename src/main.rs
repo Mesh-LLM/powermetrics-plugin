@@ -125,6 +125,7 @@ async fn run(mut context: PluginContext<'static>, tariff: Option<price::Tariff>)
             _ = publish.tick() => {
                 let now = unix_now();
                 totals.record(settler.meter.counters(), now);
+                settler.meter.set_resting_watts(totals.resting_watts(now));
                 publishes_since_save += 1;
                 if publishes_since_save >= SAVE_EVERY_PUBLISHES {
                     publishes_since_save = 0;

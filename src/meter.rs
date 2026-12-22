@@ -11,7 +11,8 @@
 //! and an execution's tokens count together with its share, or not at all
 //! when part of its run fell in a sampling gap, after the sampler went quiet,
 //! or in a stretch of the feed that was lost. Tokens and energy therefore
-//! always describe the same work.
+//! always describe the same work. A request that ran while another program was
+//! using the GPU is left out too: the sensor cannot tell whose watts are whose.
 
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -24,6 +25,13 @@ pub type ExecutionId = u64;
 const MAX_SAMPLE_GAP_SECONDS: f64 = 10.0;
 /// Idle draw is reported once this much idle time has been measured.
 const MIN_IDLE_SECONDS: f64 = 5.0;
+/// A GPU keeps its clocks up for a moment after work: an RTX 4070 Ti took 5 s
+/// to fall from 148 W back to its idle draw. Idle time this soon after work is
+/// the node's doing, never another program's.
+const SETTLE_SECONDS: f64 = 30.0;
+/// How far back the recent quiet draw looks, so one odd reading is not taken
+/// for another program: the same GPU reads anywhere from 6 to 12 W at rest.
+const QUIET_SECONDS: f64 = 30.0;
 
 /// One request's share of the busy energy, kept until it can be rated.
 #[derive(Debug, Default)]
@@ -33,7 +41,8 @@ struct RequestEnergy {
     /// Output tokens, from whichever event reports them first.
     tokens: Option<u64>,
     /// Not to be rated: part of its run was not measured (a sampling gap, or
-    /// no recent sample when it started or ended), or it generates no text.
+    /// no recent sample when it started or ended), another program was using
+    /// the GPU, or it generates no text.
     unmeasured: bool,
     /// The backend is still computing for it.
     computing: bool,
@@ -53,6 +62,15 @@ pub struct EnergyMeter {
     busy_joules: f64,
     idle_joules: f64,
     idle_seconds: f64,
+    /// The part of the idle time and energy within [`SETTLE_SECONDS`] of work.
+    settling_joules: f64,
+    settling_seconds: f64,
+    /// When the GPU is taken to have settled after the last work.
+    settled_at: f64,
+    /// The draw lately while the node had nothing to do, settling left out.
+    quiet_watts: Option<f64>,
+    /// What the GPU draws when nothing uses it, from the running totals.
+    resting_watts: Option<f64>,
     /// Output tokens of every request that ended, rated or not.
     served_tokens: u64,
     /// Energy, busy time and tokens of the fully measured requests only.
@@ -66,7 +84,8 @@ pub struct EnergyMeter {
 pub struct EnergyStatusPayload {
     /// Where power readings come from, such as `nvidia-smi`.
     pub source: &'static str,
-    /// Mean board power while no request ran, once enough idle time is measured.
+    /// What keeping the node on draws while nothing uses the GPU: the resting
+    /// draw the totals know, or until then the mean while no request ran.
     pub idle_watts: Option<f64>,
     /// Energy per 1,000 output tokens on top of the idle draw.
     pub wh_per_1k_output_tokens: Option<f64>,
@@ -97,7 +116,17 @@ impl EnergyMeter {
                 if self.active.is_empty() {
                     self.idle_joules += joules;
                     self.idle_seconds += elapsed;
+                    if previous_seconds < self.settled_at {
+                        self.settling_joules += joules;
+                        self.settling_seconds += elapsed;
+                    } else {
+                        let now = joules / elapsed;
+                        let before = self.quiet_watts.unwrap_or(now);
+                        let weight = 1.0 - (-elapsed / QUIET_SECONDS).exp();
+                        self.quiet_watts = Some(before + (now - before) * weight);
+                    }
                 } else {
+                    self.settled_at = seconds + SETTLE_SECONDS;
                     self.busy_seconds += elapsed;
                     self.busy_joules += joules;
                     let share = 1.0 / self.active.len() as f64;
@@ -143,7 +172,7 @@ impl EnergyMeter {
     }
 
     pub fn request_started(&mut self, request: ExecutionId, seconds: f64) {
-        let measured = self.sampled_recently(seconds);
+        let measured = self.sampled_recently(seconds) && !self.others_use_the_gpu();
         let energy = self.requests.entry(request).or_default();
         energy.computing = true;
         energy.unmeasured |= !measured;
@@ -218,6 +247,22 @@ impl EnergyMeter {
             busy_seconds: self.busy_seconds,
             idle_joules: self.idle_joules,
             idle_seconds: self.idle_seconds,
+            settling_joules: self.settling_joules,
+            settling_seconds: self.settling_seconds,
+        }
+    }
+
+    /// What the GPU draws when nothing uses it, as the running totals know it.
+    pub fn set_resting_watts(&mut self, watts: Option<f64>) {
+        self.resting_watts = watts;
+    }
+
+    /// Before its last work, the node saw the GPU draw more than it does at
+    /// rest: another program is using it.
+    fn others_use_the_gpu(&self) -> bool {
+        match (self.quiet_watts, self.resting_watts) {
+            (Some(quiet), Some(resting)) => crate::totals::others_watts(quiet, resting) > 0.0,
+            _ => false,
         }
     }
 
@@ -227,8 +272,9 @@ impl EnergyMeter {
     }
 
     pub fn status(&self, source: &'static str) -> EnergyStatusPayload {
-        let idle_watts =
-            (self.idle_seconds >= MIN_IDLE_SECONDS).then(|| self.idle_joules / self.idle_seconds);
+        let idle_watts = self.resting_watts.or_else(|| {
+            (self.idle_seconds >= MIN_IDLE_SECONDS).then(|| self.idle_joules / self.idle_seconds)
+        });
         let per_1k_tokens = |joules: f64| {
             (self.output_tokens > 0).then(|| joules / 3600.0 / (self.output_tokens as f64 / 1000.0))
         };
@@ -367,6 +413,76 @@ mod tests {
         let status = meter.status(SOURCE);
         assert_eq!(status.busy_seconds, 1.0);
         assert_eq!(status.idle_seconds, 1.0);
+    }
+
+    #[test]
+    fn idle_time_right_after_work_is_kept_apart() {
+        let mut meter = EnergyMeter::default();
+        samples(&mut meter, 0, 10, 10.0);
+        meter.request_started(1, 10.0);
+        meter.record_power(11.0, 100.0);
+        meter.request_closed(&1, 11.5);
+        meter.record_power(12.0, 100.0);
+        // 60 s idle: the first 30 fall within the settling time.
+        samples(&mut meter, 13, 72, 10.0);
+        let counters = meter.counters();
+        assert_eq!(counters.busy_seconds, 2.0);
+        assert_eq!(counters.idle_seconds, 70.0);
+        assert_eq!(counters.settling_seconds, 30.0);
+        // [12, 13] averages 100 W and 10 W, then 29 s at 10 W.
+        assert!((counters.settling_joules - 345.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_request_served_while_another_program_uses_the_gpu_is_not_rated() {
+        let mut meter = meter_with_a_rate();
+        meter.set_resting_watts(Some(10.0));
+        let before = meter.status(SOURCE);
+        // A game: 200 W with nothing for the node to do, long after its work.
+        samples(&mut meter, 21, 200, 200.0);
+        meter.request_started(8, 200.0);
+        samples(&mut meter, 201, 209, 250.0);
+        meter.tokens_completed(8, 2_000);
+        meter.request_closed(&8, 209.5);
+        meter.record_power(210.0, 250.0);
+        let during = meter.status(SOURCE);
+        assert_eq!(during.output_tokens, before.output_tokens);
+        assert_eq!(during.idle_watts, Some(10.0));
+        assert_eq!(
+            during.wh_per_1k_output_tokens,
+            before.wh_per_1k_output_tokens
+        );
+        assert_eq!(meter.counters().output_tokens, 3_000);
+
+        // The game closes; once the draw is back at rest, requests count again.
+        samples(&mut meter, 211, 500, 10.0);
+        meter.request_started(9, 500.0);
+        samples(&mut meter, 501, 509, 110.0);
+        meter.tokens_completed(9, 1_000);
+        meter.request_closed(&9, 509.5);
+        meter.record_power(510.0, 110.0);
+        assert_eq!(
+            meter.status(SOURCE).output_tokens,
+            before.output_tokens + 1_000
+        );
+    }
+
+    #[test]
+    fn a_busy_node_does_not_take_its_own_cooling_down_for_a_game() {
+        let mut meter = EnergyMeter::default();
+        meter.set_resting_watts(Some(10.0));
+        samples(&mut meter, 0, 60, 10.0);
+        // A request every 10 s, the GPU still at 50 W in between.
+        let mut now = 60;
+        for request in 1..=30 {
+            meter.request_started(request, f64::from(now));
+            samples(&mut meter, now + 1, now + 4, 150.0);
+            meter.tokens_completed(request, 100);
+            meter.request_closed(&request, f64::from(now) + 4.5);
+            samples(&mut meter, now + 5, now + 10, 50.0);
+            now += 10;
+        }
+        assert_eq!(meter.status(SOURCE).output_tokens, 3_000);
     }
 
     #[test]

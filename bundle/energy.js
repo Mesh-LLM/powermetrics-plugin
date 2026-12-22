@@ -149,7 +149,7 @@ function mountEnergyPage({ element, host }) {
     grid.append(box);
   }
   card("watts", "Board power now", "Summed over the GPUs");
-  card("idle", "Idle draw", "Mean power while no request runs");
+  card("idle", "Idle draw", "Power while nothing uses the GPU");
   card("marginal", "Energy per 1,000 tokens", "On top of the idle draw");
   card("total", "Energy per 1,000 tokens, idle included", "What serving costs a machine that runs only for it");
   card("cost", "Cost per million tokens", "On top of the idle draw");
@@ -303,7 +303,7 @@ function mountEnergyPage({ element, host }) {
     }
     totalsTable.replaceChildren(...cells);
     totalsNote.textContent = `Serving is the GPU energy while requests ran, idle draw included; above idle is what serving added to a machine that runs anyway.${
-      priced ? " Electricity is every hour the plugin measured, serving and idle." : ""
+      priced ? " Electricity is every hour the node was on, serving and idle, without what games and other programs drew." : ""
     } GPU sensor only, so the whole machine draws more.`;
   }
 

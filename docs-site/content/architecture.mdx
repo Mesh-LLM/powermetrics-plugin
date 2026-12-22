@@ -47,16 +47,32 @@ the node only forwards never counts. The meter:
 2. Splits a busy interval's energy **equally among the executions that ran in
    it**, so concurrent requests share.
 3. Rates an execution only when its **whole run was measured**: a sampling
-   gap longer than 10 s, a reading missing at its start or end, or a loss in
-   the feed leaves its tokens out. Tokens and energy therefore always
-   describe the same work.
+   gap longer than 10 s, a reading missing at its start or end, a loss in
+   the feed, or another program using the GPU when it started leaves its
+   tokens out. Tokens and energy therefore always describe the same work.
 
 Readings start counting only once a local model is served (`ModelReady`, or
 ready models in a snapshot), so the idle draw is the node's draw **with a
-model loaded**. `idle_watts` is reported once 5 s of idle time has been
-measured. The two rates divide the fully measured requests' share of busy
+model loaded**. `idle_watts` is the lowest hourly mean within a day, kept
+across restarts; until a first quiet minute is measured, it is the mean while
+no request ran, from 5 s on. The two rates divide the fully measured requests' share of busy
 energy by their output tokens — `wh_per_1k_output_tokens` subtracts the idle
 draw those requests absorbed, `wh_per_1k_output_tokens_total` does not.
+
+## Games and other programs
+
+The sensor reads the whole GPU, so a game played on the same machine is in it.
+While the node has nothing to do it only costs its idle draw, so the totals put
+what an hour drew above that on other programs: `other_programs_wh`, in none of
+the node's figures. An idle GPU drifts by itself, so an hour only counts when it
+is more than 10 W above the idle draw, or half of it on a machine that idles
+above 20 W. While the node serves, the other program is taken to go on drawing
+what it drew in the rest of the hour.
+
+This works from power alone, on every supported GPU, so it is an estimate. A
+program that only runs while the node serves counts as the node's, and the 30 s
+after a request, when the GPU still holds its clocks up, are never put on
+another program.
 
 ## The settler and the publish loop
 
