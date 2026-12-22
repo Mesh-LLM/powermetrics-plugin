@@ -122,13 +122,17 @@ pub fn start(readings: mpsc::UnboundedSender<(&'static str, Reading)>) {
     apple::start(readings.clone());
     tokio::spawn(async move {
         let mut first = true;
+        let mut measured = false;
         loop {
             match nvidia::sample(readings.clone()).await {
                 Ok(nvidia::Ended::NoGpu) if first => return amd::start(readings),
-                Ok(nvidia::Ended::NoPower) => return,
+                // A GPU that has reported its power before is only recovering
+                // when it misses a first round after a restart.
+                Ok(nvidia::Ended::NoPower) if !measured => return,
                 // Once nvidia-smi has listed GPUs, falling back to AMD would
                 // publish an APU's figure as this node's: try nvidia-smi again.
-                Ok(nvidia::Ended::NoGpu | nvidia::Ended::Stopped) => {
+                Ok(ended) => {
+                    measured |= matches!(ended, nvidia::Ended::Stopped);
                     eprintln!("powermetrics-plugin: nvidia-smi stopped; starting it again")
                 }
                 Err(error) => eprintln!(
