@@ -130,7 +130,10 @@ pub fn start(readings: mpsc::UnboundedSender<(&'static str, Reading)>) {
         let mut first = true;
         let mut measured = false;
         loop {
-            match nvidia::sample(readings.clone()).await {
+            let Some(ended) = while_read(&readings, nvidia::sample(readings.clone())).await else {
+                return;
+            };
+            match ended {
                 Ok(nvidia::Ended::NoGpu) if first => return amd::start(readings),
                 // A GPU that has reported its power before is only recovering
                 // when it misses a first round after a restart.
@@ -152,6 +155,19 @@ pub fn start(readings: mpsc::UnboundedSender<(&'static str, Reading)>) {
             }
         }
     });
+}
+
+/// Runs `sampling` to its end, or drops it and returns `None` once nobody reads
+/// the readings: the host refused the inference feed or it was lost, and a GPU
+/// must not be polled every second for nothing.
+async fn while_read<T>(
+    readings: &mpsc::UnboundedSender<(&'static str, Reading)>,
+    sampling: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        ended = sampling => Some(ended),
+        () = readings.closed() => None,
+    }
 }
 
 /// How long a stopped `nvidia-smi` waits before it is started again.
@@ -302,7 +318,11 @@ mod apple {
                         Ok(metrics) => {
                             match super::macmon_reading(metrics.gpu_power, &mut measured) {
                                 super::MacmonReading::Record(watts) => {
-                                    let _ = readings.send((SOURCE, (super::unix_now_ns(), watts)));
+                                    let reading = (super::unix_now_ns(), watts);
+                                    // Nobody reads them any more.
+                                    if readings.send((SOURCE, reading)).is_err() {
+                                        return;
+                                    }
                                 }
                                 super::MacmonReading::Skip => {}
                                 super::MacmonReading::NoSource => {
@@ -392,6 +412,16 @@ mod tests {
     async fn a_later_round_with_a_missing_reading_is_skipped() {
         let output = "0, 120.0\n1, 5.0\n0, 115.0\n1, [N/A]\n0, 110.0\n1, 20.0\n";
         assert_eq!(recorded(output, 2).await, [125.0, 130.0]);
+    }
+
+    #[tokio::test]
+    async fn sampling_ends_once_nobody_reads_it() {
+        let (readings, reader) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(super::while_read(&readings, async { 1 }).await, Some(1));
+        drop(reader);
+        let endless = super::while_read(&readings, std::future::pending::<()>());
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), endless).await;
+        assert_eq!(ended, Ok(None), "still sampling for nobody");
     }
 
     #[tokio::test]
