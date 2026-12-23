@@ -14,6 +14,10 @@ const POLL_MS = 5000;
 const EARNINGS_MS = 30000;
 const CONTROL_URL = "/api/plugins/pay-lightning/tools/control";
 const STORAGE_KEY = "powermetrics-plugin.node.tariff";
+// The page is served by a running node, so a lasting silence has another cause.
+const NOTHING_YET =
+  `${PLUGIN} has published nothing yet. If this lasts, its [[plugin]] entry may lack ` +
+  "allow_inference_observation = true (set it, then restart the node), or it found no GPU power sensor here.";
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MSAT_PER_BTC = 1e11;
 // Long-tailed ease-out: the motion lands softly, never in steps.
@@ -532,7 +536,8 @@ function mountNodePage({ element, host }) {
 
   function render(entry) {
     if (!entry) {
-      status.textContent = `${PLUGIN} has published nothing yet. Figures start once the node runs.`;
+      status.textContent = NOTHING_YET;
+      status.style.color = tokens.foreground;
       return;
     }
     const first = data === null;

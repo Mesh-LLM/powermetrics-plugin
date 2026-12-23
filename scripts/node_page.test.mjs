@@ -1,8 +1,12 @@
 // The pages' figures, without a browser: `node --test scripts/`.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ownPrices, verdict } from "../bundle/energy.js";
-import {
+import * as energyPage from "../bundle/energy.js";
+import * as nodePage from "../bundle/node.js";
+import { mountPage } from "./fake_page.mjs";
+
+const { ownPrices, verdict } = energyPage;
+const {
   easeOutExpo,
   effectiveTariff,
   ledger,
@@ -13,7 +17,7 @@ import {
   share,
   typed,
   WINDOWS,
-} from "../bundle/node.js";
+} = nodePage;
 
 const window = (tokens, energyWh, aboveIdleWh = null) => ({
   output_tokens: tokens,
@@ -192,4 +196,19 @@ test("a sensor is quiet once its last reading is older than the limit", () => {
 test("a typed price keeps its digits, amounts keep three", () => {
   assert.match(money(0.2016, "", 6), /^0[.,]2016$/);
   assert.match(money(0.2016, ""), /^0[.,]202$/);
+});
+
+test("a page with nothing to show says what is missing, not that the node is off", async (t) => {
+  for (const [module, name] of [[energyPage, "energy"], [nodePage, "node"]]) {
+    await t.test(name, async (t) => {
+      const answers = { status: {}, down: true };
+      const page = await mountPage(t, module, name, answers);
+      assert.equal(page.status.style.color, "bad");
+      answers.down = false;
+      await page.poll();
+      assert.match(page.status.textContent, /allow_inference_observation = true/);
+      assert.match(page.status.textContent, /GPU/);
+      assert.equal(page.status.style.color, "foreground");
+    });
+  }
 });
