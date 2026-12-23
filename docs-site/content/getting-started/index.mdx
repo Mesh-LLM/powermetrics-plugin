@@ -63,7 +63,8 @@ allow_inference_observation = true
 
 `just verify` runs the full local check: `cargo fmt --all --check`,
 `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`,
-and the packaging-script unit tests. The same checks run in CI on Linux
+the packaging-script unit tests and the console page tests (these need Node.js
+20 or later). The same checks run in CI on Linux
 (x86_64 and ARM64), macOS, and Windows (x86_64 and ARM64); see
 [Releasing](/releasing/) for the workflows.
 
