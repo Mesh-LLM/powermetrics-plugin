@@ -212,3 +212,11 @@ test("a page with nothing to show says what is missing, not that the node is off
     });
   }
 });
+
+test("a bitcoin price of 0 is no price, as for the plugin's --btc-price", () => {
+  const plugin = { electricity_price_per_kwh: 0.2, btc_price: 90000 };
+  assert.equal(effectiveTariff(plugin, { btcPrice: 0 }).btcPrice, 90000);
+  assert.equal(effectiveTariff({}, { btcPrice: 0 }).btcPrice, null);
+  // Electricity can be free.
+  assert.equal(effectiveTariff(plugin, { pricePerKwh: 0 }).pricePerKwh, 0);
+});

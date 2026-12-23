@@ -76,16 +76,17 @@ export function readEarnings(body) {
 }
 
 // The tariff the page uses: what was set here, else the plugin's own flags.
-// A price set here never needs the plugin to restart.
+// A price set here never needs the plugin to restart. Electricity can be free,
+// but a bitcoin at 0 would show everything earned as worth nothing.
 export function effectiveTariff(data, saved) {
-  const pick = (own, plugin) => {
+  const pick = (own, plugin, valid) => {
     const value = finite(own);
-    if (value !== null && value >= 0) return { value, local: true };
+    if (value !== null && valid(value)) return { value, local: true };
     const fallback = finite(plugin);
-    return fallback !== null && fallback >= 0 ? { value: fallback, local: false } : { value: null, local: false };
+    return { value: fallback !== null && valid(fallback) ? fallback : null, local: false };
   };
-  const kwh = pick(saved?.pricePerKwh, data?.electricity_price_per_kwh);
-  const btc = pick(saved?.btcPrice, data?.btc_price);
+  const kwh = pick(saved?.pricePerKwh, data?.electricity_price_per_kwh, (price) => price >= 0);
+  const btc = pick(saved?.btcPrice, data?.btc_price, (price) => price > 0);
   const own = typeof saved?.currency === "string" ? saved.currency.trim().toUpperCase() : "";
   return {
     pricePerKwh: kwh.value,
