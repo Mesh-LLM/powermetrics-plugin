@@ -220,3 +220,16 @@ test("a bitcoin price of 0 is no price, as for the plugin's --btc-price", () => 
   // Electricity can be free.
   assert.equal(effectiveTariff(plugin, { pricePerKwh: 0 }).pricePerKwh, 0);
 });
+
+test("what was earned never passes for money while it is still in millisatoshis", async (t) => {
+  const data = { electricity_price_per_kwh: 0.2, currency: "EUR", totals };
+  const page = await mountPage(t, nodePage, "node", {
+    status: { "powermetrics-plugin": { state: "ready", data } },
+    earnings: { last_24h: { msat: 50_000_000, requests: 3 } },
+  });
+  assert.equal(page.figure("Earned").textContent, "50k sat");
+  // 50,000 sat at 100,000 a bitcoin are 50: nothing on the way there is more.
+  page.type("btcPrice", "100000");
+  page.draw(20);
+  assert.equal(page.figure("Earned").textContent, money(50, "EUR"));
+});

@@ -309,7 +309,7 @@ function mountNodePage({ element, host }) {
     }, "–");
     const detail = el("span", { ...muted, fontSize: "0.75rem" }, "");
     wrap.append(el("dt", { ...muted, fontSize: "0.8125rem" }, label), value, detail);
-    figure[key] = { wrap, value, detail, shown: null };
+    figure[key] = { wrap, value, detail, shown: null, unit: null };
     figures.append(wrap);
   }
   addFigure("tokens", "Tokens served");
@@ -434,10 +434,12 @@ function mountNodePage({ element, host }) {
     marker.style.transform = `translateX(${button.offsetLeft}px)`;
   }
 
-  // Numbers glide from the last value shown to the new one.
-  function tween(entry, to, format) {
-    const from = entry.shown;
+  // Numbers glide from the last value shown to the new one, within one unit:
+  // from millisatoshis to euros they would pass through absurd amounts.
+  function tween(entry, to, format, unit = null) {
+    const from = entry.unit === unit ? entry.shown : null;
     entry.shown = to;
+    entry.unit = unit;
     if (to === null) {
       entry.value.textContent = "–";
       return;
@@ -483,9 +485,8 @@ function mountNodePage({ element, host }) {
     figure.earned.wrap.style.display = earningsKnown ? "" : "none";
     figure.net.wrap.style.display = earningsKnown ? "" : "none";
     if (earningsKnown) {
-      tween(figure.earned, row.earned ?? row.earnedMsat, (value) =>
-        row.earned != null ? money(value, currency) : sats(value),
-      );
+      if (row.earned != null) tween(figure.earned, row.earned, (value) => money(value, currency), "money");
+      else tween(figure.earned, row.earnedMsat, sats, "msat");
       figure.earned.detail.textContent =
         row.earnedMsat == null ? "Nothing sold" : row.earned != null ? sats(row.earnedMsat) : "Set a bitcoin price to compare";
       tween(figure.net, row.net, (value) => money(value, currency));
