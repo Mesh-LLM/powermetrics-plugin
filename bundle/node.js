@@ -18,6 +18,8 @@ const STORAGE_KEY = "powermetrics-plugin.node.tariff";
 const NOTHING_YET =
   `${PLUGIN} has published nothing yet. If this lasts, its [[plugin]] entry may lack ` +
   "allow_inference_observation = true (set it, then restart the node), or it found no GPU power sensor here.";
+// The plugin's own prices, as it publishes them.
+const PLUGIN_PRICES = ["electricity_price_per_kwh", "currency", "btc_price"];
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MSAT_PER_BTC = 1e11;
 // Long-tailed ease-out: the motion lands softly, never in steps.
@@ -542,14 +544,16 @@ function mountNodePage({ element, host }) {
       status.style.color = tokens.foreground;
       return;
     }
-    const first = data === null;
+    const before = data;
     data = entry.data ?? {};
     const quiet = entry.state === "ready" && sensorQuiet(data, Date.now());
     status.textContent = quiet
       ? `No power reading since ${new Date(data.last_reading_unix_ns / 1e6).toLocaleTimeString()}: the totals are paused`
       : entry.state === "ready" ? "Live" : `Plugin ${entry.state}`;
     status.style.color = entry.state === "ready" && !quiet ? tokens.foreground : tokens.warn;
-    if (first) fillInputs();
+    // Again only when the plugin's own prices changed: a poll must not undo
+    // what is being typed.
+    if (!before || PLUGIN_PRICES.some((key) => data[key] !== before[key])) fillInputs();
     paint();
   }
 

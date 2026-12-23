@@ -233,3 +233,17 @@ test("what was earned never passes for money while it is still in millisatoshis"
   page.draw(20);
   assert.equal(page.figure("Earned").textContent, money(50, "EUR"));
 });
+
+test("the price fields follow the plugin's prices when it restarts with others", async (t) => {
+  const plugin = { state: "ready", data: { electricity_price_per_kwh: 0.2, currency: "EUR", totals } };
+  const page = await mountPage(t, nodePage, "node", { status: { "powermetrics-plugin": plugin } });
+  assert.equal(page.input("pricePerKwh").value, 0.2);
+  page.input("currency").value = "us";
+  await page.poll();
+  assert.equal(page.input("currency").value, "us", "a poll leaves what is being typed");
+  page.input("currency").value = "EUR";
+  Object.assign(plugin.data, { electricity_price_per_kwh: 0.3, btc_price: 90000 });
+  await page.poll();
+  assert.equal(page.input("pricePerKwh").value, 0.3);
+  assert.equal(page.input("btcPrice").value, 90000);
+});
