@@ -14,6 +14,12 @@ const POLL_MS = 5000;
 const EARNINGS_MS = 30000;
 const CONTROL_URL = "/api/plugins/pay-lightning/tools/control";
 const STORAGE_KEY = "powermetrics-plugin.node.tariff";
+// The page is served by a running node, so a lasting silence has another cause.
+const NOTHING_YET =
+  `${PLUGIN} has published nothing yet. If this lasts, its [[plugin]] entry may lack ` +
+  "allow_inference_observation = true (set it, then restart the node), or it found no GPU power sensor here.";
+// The plugin's own prices, as it publishes them.
+const PLUGIN_PRICES = ["electricity_price_per_kwh", "currency", "btc_price"];
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MSAT_PER_BTC = 1e11;
 // Long-tailed ease-out: the motion lands softly, never in steps.
@@ -72,16 +78,17 @@ export function readEarnings(body) {
 }
 
 // The tariff the page uses: what was set here, else the plugin's own flags.
-// A price set here never needs the plugin to restart.
+// A price set here never needs the plugin to restart. Electricity can be free,
+// but a bitcoin at 0 would show everything earned as worth nothing.
 export function effectiveTariff(data, saved) {
-  const pick = (own, plugin) => {
+  const pick = (own, plugin, valid) => {
     const value = finite(own);
-    if (value !== null && value >= 0) return { value, local: true };
+    if (value !== null && valid(value)) return { value, local: true };
     const fallback = finite(plugin);
-    return fallback !== null && fallback >= 0 ? { value: fallback, local: false } : { value: null, local: false };
+    return { value: fallback !== null && valid(fallback) ? fallback : null, local: false };
   };
-  const kwh = pick(saved?.pricePerKwh, data?.electricity_price_per_kwh);
-  const btc = pick(saved?.btcPrice, data?.btc_price);
+  const kwh = pick(saved?.pricePerKwh, data?.electricity_price_per_kwh, (price) => price >= 0);
+  const btc = pick(saved?.btcPrice, data?.btc_price, (price) => price > 0);
   const own = typeof saved?.currency === "string" ? saved.currency.trim().toUpperCase() : "";
   return {
     pricePerKwh: kwh.value,
@@ -304,7 +311,7 @@ function mountNodePage({ element, host }) {
     }, "–");
     const detail = el("span", { ...muted, fontSize: "0.75rem" }, "");
     wrap.append(el("dt", { ...muted, fontSize: "0.8125rem" }, label), value, detail);
-    figure[key] = { wrap, value, detail, shown: null };
+    figure[key] = { wrap, value, detail, shown: null, unit: null };
     figures.append(wrap);
   }
   addFigure("tokens", "Tokens served");
@@ -429,10 +436,12 @@ function mountNodePage({ element, host }) {
     marker.style.transform = `translateX(${button.offsetLeft}px)`;
   }
 
-  // Numbers glide from the last value shown to the new one.
-  function tween(entry, to, format) {
-    const from = entry.shown;
+  // Numbers glide from the last value shown to the new one, within one unit:
+  // from millisatoshis to euros they would pass through absurd amounts.
+  function tween(entry, to, format, unit = null) {
+    const from = entry.unit === unit ? entry.shown : null;
     entry.shown = to;
+    entry.unit = unit;
     if (to === null) {
       entry.value.textContent = "–";
       return;
@@ -478,9 +487,8 @@ function mountNodePage({ element, host }) {
     figure.earned.wrap.style.display = earningsKnown ? "" : "none";
     figure.net.wrap.style.display = earningsKnown ? "" : "none";
     if (earningsKnown) {
-      tween(figure.earned, row.earned ?? row.earnedMsat, (value) =>
-        row.earned != null ? money(value, currency) : sats(value),
-      );
+      if (row.earned != null) tween(figure.earned, row.earned, (value) => money(value, currency), "money");
+      else tween(figure.earned, row.earnedMsat, sats, "msat");
       figure.earned.detail.textContent =
         row.earnedMsat == null ? "Nothing sold" : row.earned != null ? sats(row.earnedMsat) : "Set a bitcoin price to compare";
       tween(figure.net, row.net, (value) => money(value, currency));
@@ -532,17 +540,20 @@ function mountNodePage({ element, host }) {
 
   function render(entry) {
     if (!entry) {
-      status.textContent = `${PLUGIN} has published nothing yet. Figures start once the node runs.`;
+      status.textContent = NOTHING_YET;
+      status.style.color = tokens.foreground;
       return;
     }
-    const first = data === null;
+    const before = data;
     data = entry.data ?? {};
     const quiet = entry.state === "ready" && sensorQuiet(data, Date.now());
     status.textContent = quiet
       ? `No power reading since ${new Date(data.last_reading_unix_ns / 1e6).toLocaleTimeString()}: the totals are paused`
       : entry.state === "ready" ? "Live" : `Plugin ${entry.state}`;
     status.style.color = entry.state === "ready" && !quiet ? tokens.foreground : tokens.warn;
-    if (first) fillInputs();
+    // Again only when the plugin's own prices changed: a poll must not undo
+    // what is being typed.
+    if (!before || PLUGIN_PRICES.some((key) => data[key] !== before[key])) fillInputs();
     paint();
   }
 

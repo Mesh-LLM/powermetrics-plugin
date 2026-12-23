@@ -1,8 +1,12 @@
 // The pages' figures, without a browser: `node --test scripts/`.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ownPrices, verdict } from "../bundle/energy.js";
-import {
+import * as energyPage from "../bundle/energy.js";
+import * as nodePage from "../bundle/node.js";
+import { mountPage } from "./fake_page.mjs";
+
+const { ownPrices, verdict } = energyPage;
+const {
   easeOutExpo,
   effectiveTariff,
   ledger,
@@ -13,7 +17,7 @@ import {
   share,
   typed,
   WINDOWS,
-} from "../bundle/node.js";
+} = nodePage;
 
 const window = (tokens, energyWh, aboveIdleWh = null) => ({
   output_tokens: tokens,
@@ -192,4 +196,54 @@ test("a sensor is quiet once its last reading is older than the limit", () => {
 test("a typed price keeps its digits, amounts keep three", () => {
   assert.match(money(0.2016, "", 6), /^0[.,]2016$/);
   assert.match(money(0.2016, ""), /^0[.,]202$/);
+});
+
+test("a page with nothing to show says what is missing, not that the node is off", async (t) => {
+  for (const [module, name] of [[energyPage, "energy"], [nodePage, "node"]]) {
+    await t.test(name, async (t) => {
+      const answers = { status: {}, down: true };
+      const page = await mountPage(t, module, name, answers);
+      assert.equal(page.status.style.color, "bad");
+      answers.down = false;
+      await page.poll();
+      assert.match(page.status.textContent, /allow_inference_observation = true/);
+      assert.match(page.status.textContent, /GPU/);
+      assert.equal(page.status.style.color, "foreground");
+    });
+  }
+});
+
+test("a bitcoin price of 0 is no price, as for the plugin's --btc-price", () => {
+  const plugin = { electricity_price_per_kwh: 0.2, btc_price: 90000 };
+  assert.equal(effectiveTariff(plugin, { btcPrice: 0 }).btcPrice, 90000);
+  assert.equal(effectiveTariff({}, { btcPrice: 0 }).btcPrice, null);
+  // Electricity can be free.
+  assert.equal(effectiveTariff(plugin, { pricePerKwh: 0 }).pricePerKwh, 0);
+});
+
+test("what was earned never passes for money while it is still in millisatoshis", async (t) => {
+  const data = { electricity_price_per_kwh: 0.2, currency: "EUR", totals };
+  const page = await mountPage(t, nodePage, "node", {
+    status: { "powermetrics-plugin": { state: "ready", data } },
+    earnings: { last_24h: { msat: 50_000_000, requests: 3 } },
+  });
+  assert.equal(page.figure("Earned").textContent, "50k sat");
+  // 50,000 sat at 100,000 a bitcoin are 50: nothing on the way there is more.
+  page.type("btcPrice", "100000");
+  page.draw(20);
+  assert.equal(page.figure("Earned").textContent, money(50, "EUR"));
+});
+
+test("the price fields follow the plugin's prices when it restarts with others", async (t) => {
+  const plugin = { state: "ready", data: { electricity_price_per_kwh: 0.2, currency: "EUR", totals } };
+  const page = await mountPage(t, nodePage, "node", { status: { "powermetrics-plugin": plugin } });
+  assert.equal(page.input("pricePerKwh").value, 0.2);
+  page.input("currency").value = "us";
+  await page.poll();
+  assert.equal(page.input("currency").value, "us", "a poll leaves what is being typed");
+  page.input("currency").value = "EUR";
+  Object.assign(plugin.data, { electricity_price_per_kwh: 0.3, btc_price: 90000 });
+  await page.poll();
+  assert.equal(page.input("pricePerKwh").value, 0.3);
+  assert.equal(page.input("btcPrice").value, 90000);
 });

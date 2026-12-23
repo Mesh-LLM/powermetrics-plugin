@@ -12,7 +12,7 @@ sources stay the source of record.
 
 | Key | Where | Value |
 | --- | --- | --- |
-| `name` | `[[plugin]]` | `powermetrics-plugin` (installed release) or any label with `command` set when building from source |
+| `name` | `[[plugin]]` | `powermetrics-plugin`, also when built from source: the host refuses a plugin that identifies itself by another name |
 | `command` | `[[plugin]]` | Only when built from source: absolute path to the binary |
 | `allow_inference_observation` | `[[plugin]]` | `true` — required, or the feed stays off and no energy is measured |
 
