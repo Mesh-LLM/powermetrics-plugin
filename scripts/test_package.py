@@ -52,6 +52,11 @@ class PackageTest(unittest.TestCase):
             self.assertEqual(name, path.name)
             self.assertEqual(digest, hashlib.sha256(path.read_bytes()).hexdigest())
 
+    def test_a_checksum_file_built_on_windows_works_with_sha256sum(self):
+        for path in package.package(self.binary, 'x86_64-pc-windows-msvc', self.root / 'dist'):
+            checksum = path.with_name(path.name + '.sha256').read_bytes()
+            self.assertNotIn(b'\r', checksum, 'sha256sum -c would look for a name ending in a carriage return')
+
 
 if __name__ == '__main__':
     unittest.main()

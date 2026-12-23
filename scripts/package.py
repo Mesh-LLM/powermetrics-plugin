@@ -35,7 +35,9 @@ def windows(target):
 
 def write_checksum(path):
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    path.with_name(path.name + '.sha256').write_text(f'{digest}  {path.name}\n')
+    # Bytes, since text written on Windows ends its lines in CRLF, which
+    # `sha256sum -c` takes as part of the file name.
+    path.with_name(path.name + '.sha256').write_bytes(f'{digest}  {path.name}\n'.encode())
 
 
 def package(binary, target, output):
